@@ -19,7 +19,14 @@ from app.core.security import validate_storage_key
 from app.services.ai_service import AIConfigurationError, AIProviderError, AIQuotaError
 from app.services.embedding_service import GeminiEmbeddingProvider, l2_normalize
 from app.services.rag_service import RAGService
-from app.services.storage_service import StorageError, StorageService, SupabaseStorageAdapter, storage_service
+from app.services.storage_service import (
+    StorageError,
+    StorageService,
+    SupabaseStorageAdapter,
+    _redact_supabase_error,
+    classify_supabase_key_format,
+    storage_service,
+)
 from app.services.vector_store import PgVectorStore, VectorStoreError, _redact_db_url
 from tests.conftest import create_sample_pdf_bytes, register_and_auth_header
 
@@ -477,3 +484,144 @@ print('CLEAN_STARTUP_OK')
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "CLEAN_STARTUP_OK" in proc.stdout
+
+
+def test_supabase_key_format_headers_and_upsert_false(monkeypatch):
+    # Classification checks (never returns key values)
+    assert classify_supabase_key_format("") == "empty"
+    assert classify_supabase_key_format("sb_secret_fake_abc123") == "sb_secret"
+    assert classify_supabase_key_format("sb_publishable_fake_xyz789") == "sb_publishable"
+    fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig123456"
+    assert classify_supabase_key_format(fake_jwt) == "legacy_jwt"
+    assert classify_supabase_key_format("some-other-token") == "other"
+
+    # Error redaction covers sb_secret, sb_publishable, and JWTs
+    leaked = f"err sb_secret_realvalue999 sb_publishable_pubvalue888 {fake_jwt}"
+    redacted = _redact_supabase_error(leaked)
+    assert "realvalue999" not in redacted
+    assert "pubvalue888" not in redacted
+    assert "sig123456" not in redacted
+
+    captured = []
+    objects = {}
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.method, request.url.path, dict(request.headers)))
+        if request.method == "POST" and "/object/sign/" in request.url.path:
+            return httpx.Response(200, json={"signedURL": "/object/sign/scholarforge-files/u1/p1/paper/a.pdf?token=ok"})
+        if request.method == "POST" and "/object/" in request.url.path:
+            key = request.url.path.split("/object/scholarforge-files/", 1)[1]
+            objects[key] = request.content
+            return httpx.Response(200, json={"Key": key})
+        if request.method == "HEAD" and "/object/" in request.url.path:
+            key = request.url.path.split("/object/scholarforge-files/", 1)[1]
+            return httpx.Response(200 if key in objects else 404)
+        if request.method == "GET" and "/object/" in request.url.path:
+            key = request.url.path.split("/object/scholarforge-files/", 1)[1]
+            return httpx.Response(200, content=objects[key]) if key in objects else httpx.Response(404)
+        if request.method == "DELETE":
+            return httpx.Response(200, json=[])
+        return httpx.Response(500)
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+
+    # 1) New sb_secret_ key: MUST send `apikey` ONLY (NO Authorization Bearer!) and x-upsert: false by default
+    sb_adapter = SupabaseStorageAdapter(
+        supabase_url="https://demo.supabase.co",
+        service_role_key="sb_secret_testonly_1234567890",
+        bucket="scholarforge-files",
+    )
+    assert sb_adapter.key_format == "sb_secret"
+    sb_adapter.upload_bytes("u1/p1/paper/a.pdf", b"%PDF-1.4 hi", "application/pdf")
+    assert sb_adapter.object_exists("u1/p1/paper/a.pdf") is True
+    assert sb_adapter.object_exists("u1/p1/paper/missing.pdf") is False
+    assert sb_adapter.download_bytes("u1/p1/paper/a.pdf") == b"%PDF-1.4 hi"
+    sb_adapter.create_signed_url("u1/p1/paper/a.pdf")
+    sb_adapter.delete_object("u1/p1/paper/a.pdf")
+
+    for method, _path, hdrs in captured:
+        lower_hdrs = {k.lower(): v for k, v in hdrs.items()}
+        assert lower_hdrs.get("apikey") == "sb_secret_testonly_1234567890"
+        assert "authorization" not in lower_hdrs, f"{method} must NOT send Authorization Bearer for sb_secret_ keys"
+    upload_hdrs = {k.lower(): v for k, v in captured[0][2].items()}
+    assert upload_hdrs.get("x-upsert") == "false"
+
+    # Explicit upsert=True still works when intentionally requested
+    captured.clear()
+    sb_adapter.upload_bytes("u1/p1/paper/a.pdf", b"%PDF-1.4 v2", "application/pdf", upsert=True)
+    assert {k.lower(): v for k, v in captured[0][2].items()}.get("x-upsert") == "true"
+
+    # 2) Legacy JWT key: preserves Authorization: Bearer + apikey compatibility
+    captured.clear()
+    jwt_adapter = SupabaseStorageAdapter(
+        supabase_url="https://demo.supabase.co",
+        service_role_key=fake_jwt,
+        bucket="scholarforge-files",
+    )
+    assert jwt_adapter.key_format == "legacy_jwt"
+    jwt_adapter.upload_bytes("u1/p1/paper/b.pdf", b"%PDF-1.4 jwt", "application/pdf")
+    jwt_hdrs = {k.lower(): v for k, v in captured[0][2].items()}
+    assert jwt_hdrs.get("apikey") == fake_jwt
+    assert jwt_hdrs.get("authorization") == f"Bearer {fake_jwt}"
+    assert jwt_hdrs.get("x-upsert") == "false"
+
+    # 3) Publishable key rejected upfront with actionable error
+    pub_adapter = SupabaseStorageAdapter(
+        supabase_url="https://demo.supabase.co",
+        service_role_key="sb_publishable_wrong_key_123",
+        bucket="scholarforge-files",
+    )
+    with pytest.raises(StorageError, match="publishable"):
+        pub_adapter.upload_bytes("u1/p1/paper/c.pdf", b"%PDF", "application/pdf")
+
+    # 4) 403 RLS error message provides safe diagnostic hint without leaking key
+    rls_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            400,
+            json={
+                "statusCode": "403",
+                "error": "Unauthorized",
+                "message": "new row violates row-level security policy",
+                "code": "AccessDenied",
+            },
+        )
+    )
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(transport=rls_transport, **kwargs))
+    with pytest.raises(StorageError) as exc_info:
+        sb_adapter.upload_bytes("u1/p1/paper/d.pdf", b"%PDF", "application/pdf")
+    msg = str(exc_info.value)
+    assert "row-level security" in msg.lower()
+    assert "key_format=sb_secret" in msg
+    assert "sb_secret_testonly_1234567890" not in msg
+
+
+def test_upload_cleans_up_pdf_if_extracted_text_save_fails(test_env, monkeypatch):
+    client, _ = test_env
+    headers, _ = register_and_auth_header(client, "Cleanup User", "cleanup@uni.edu")
+    proj = client.post(
+        "/api/projects",
+        json={"title": "Cleanup Proj", "research_topic": "Storage"},
+        headers=headers,
+    ).json()
+    pid = proj["id"]
+
+    deleted_keys = []
+    monkeypatch.setattr(storage_service, "delete_pdf", lambda key: deleted_keys.append(key))
+    monkeypatch.setattr(
+        storage_service,
+        "save_extracted_text",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(StorageError("simulated extracted text upload failure")),
+    )
+
+    resp = client.post(
+        "/api/papers/upload",
+        data={"project_id": pid},
+        files=[("files", ("orphan_check.pdf", create_sample_pdf_bytes("Orphan Check"), "application/pdf"))],
+        headers=headers,
+    )
+    assert resp.status_code == 400
+    assert "simulated extracted text upload failure" in resp.json()["detail"]
+    assert len(deleted_keys) == 1
+

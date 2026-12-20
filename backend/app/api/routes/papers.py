@@ -106,7 +106,11 @@ async def upload_papers(
             paper_oid = ObjectId()
             paper_id = str(paper_oid)
             storage_key = storage_service.save_pdf(user_id, pid, paper_id, filename, content)
-            storage_service.save_extracted_text(paper_id, extracted, user_id=user_id, project_id=pid)
+            try:
+                storage_service.save_extracted_text(paper_id, extracted, user_id=user_id, project_id=pid)
+            except Exception:
+                storage_service.delete_pdf(storage_key)
+                raise
 
             paper_doc = {
                 "_id": paper_oid,
@@ -229,8 +233,18 @@ async def attach_manual_pdf_to_paper(
         extracted_size = len(json.dumps(extracted, ensure_ascii=False).encode("utf-8"))
         prev_bytes = int(paper.get("file_size_bytes") or 0) + int(paper.get("extracted_text_size_bytes") or 0)
         check_storage_quota(db, len(content) + extracted_size, replace_bytes=prev_bytes)
-        storage_key = storage_service.save_pdf(user_id, pid, paper_id, filename, content)
-        storage_service.save_extracted_text(paper_id, extracted, user_id=user_id, project_id=pid)
+        prev_storage_key = paper.get("storage_key")
+        new_storage_key = storage_service.build_pdf_key(user_id, pid, paper_id, filename)
+        if prev_storage_key:
+            storage_service.delete_pdf(prev_storage_key)
+        storage_service.delete_extracted_text(paper_id, user_id=user_id, project_id=pid)
+        storage_key = storage_service.save_pdf(user_id, pid, paper_id, filename, content, upsert=False)
+        try:
+            storage_service.save_extracted_text(paper_id, extracted, user_id=user_id, project_id=pid, upsert=False)
+        except Exception:
+            if new_storage_key:
+                storage_service.delete_pdf(storage_key)
+            raise
     except PDFValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except StorageQuotaError as exc:

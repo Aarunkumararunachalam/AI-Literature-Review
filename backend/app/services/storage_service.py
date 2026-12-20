@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,18 +21,57 @@ class StorageError(RuntimeError):
     """Raised when cloud storage operations fail."""
 
 
+def classify_supabase_key_format(key: str) -> str:
+    """
+    Classify a Supabase API key without ever returning or logging its value.
+    Returns one of: 'empty', 'sb_secret', 'sb_publishable', 'legacy_jwt', 'other'.
+    """
+    clean = (key or "").strip()
+    if not clean:
+        return "empty"
+    if clean.startswith("sb_secret_"):
+        return "sb_secret"
+    if clean.startswith("sb_publishable_"):
+        return "sb_publishable"
+    parts = clean.split(".")
+    if len(parts) == 3 and clean.startswith("eyJ") and all(parts):
+        return "legacy_jwt"
+    return "other"
+
+
 def _redact_supabase_error(msg: str) -> str:
     text = str(msg or "")
     secret = (settings.SUPABASE_SERVICE_ROLE_KEY or "").strip()
     if secret and len(secret) > 8:
         text = text.replace(secret, "<REDACTED_SUPABASE_KEY>")
+    text = re.sub(r"sb_secret_[A-Za-z0-9_\-]+", "<REDACTED_SB_SECRET>", text)
+    text = re.sub(r"sb_publishable_[A-Za-z0-9_\-]+", "<REDACTED_SB_PUBLISHABLE>", text)
+    text = re.sub(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+", "<REDACTED_JWT>", text)
     return text
+
+
+def _format_supabase_http_error(action: str, resp: httpx.Response, *, key_format: str = "unknown") -> str:
+    raw = _redact_supabase_error(resp.text)[:300]
+    hint = ""
+    lower = raw.lower()
+    if "row-level security" in lower or '"403"' in lower or resp.status_code == 403:
+        hint = (
+            f" [key_format={key_format}: verify SUPABASE_SERVICE_ROLE_KEY is the project's "
+            "secret key (sb_secret_...) or legacy service_role JWT, not an anon/publishable key, "
+            "and matches SUPABASE_URL.]"
+        )
+    return f"Supabase Storage {action} failed (HTTP {resp.status_code}): {raw}{hint}"
 
 
 class SupabaseStorageAdapter:
     """
     Lightweight backend-only Supabase Storage REST client using httpx.
     Keeps Render Free memory footprint minimal (no bulky supabase meta-package).
+
+    Authentication:
+    - New Supabase secret keys (`sb_secret_...`): sent ONLY via the `apikey` header (NOT Authorization: Bearer).
+    - Legacy `service_role` JWT keys (`eyJ...`): sent via both `apikey` and `Authorization: Bearer`.
+    - Publishable keys (`sb_publishable_...`): rejected because they cannot bypass private bucket RLS.
     """
 
     def __init__(
@@ -58,6 +98,10 @@ class SupabaseStorageAdapter:
         return raw.strip()
 
     @property
+    def key_format(self) -> str:
+        return classify_supabase_key_format(self.service_key)
+
+    @property
     def bucket(self) -> str:
         raw = self._custom_bucket if self._custom_bucket is not None else settings.SUPABASE_STORAGE_BUCKET
         return (raw or "scholarforge-files").strip()
@@ -70,14 +114,22 @@ class SupabaseStorageAdapter:
         if not self.base_url or not self.service_key:
             raise StorageError(
                 "Supabase Storage is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY "
-                "on the backend (never expose the service role key to React)."
+                "on the backend (never expose the secret key to React)."
+            )
+        if self.key_format == "sb_publishable":
+            raise StorageError(
+                "SUPABASE_SERVICE_ROLE_KEY is set to a publishable key (sb_publishable_...), which cannot "
+                "bypass private bucket RLS. Configure the backend secret key (sb_secret_...) or legacy service_role JWT."
             )
 
     def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        hdrs = {
-            "Authorization": f"Bearer {self.service_key}",
-            "apikey": self.service_key,
-        }
+        key = self.service_key
+        fmt = classify_supabase_key_format(key)
+        hdrs: Dict[str, str] = {"apikey": key}
+        # Only legacy JWT keys are sent as Authorization: Bearer.
+        # New Supabase `sb_secret_...` keys are NOT JWTs and must use `apikey` only.
+        if fmt == "legacy_jwt":
+            hdrs["Authorization"] = f"Bearer {key}"
         if extra:
             hdrs.update(extra)
         return hdrs
@@ -87,7 +139,14 @@ class SupabaseStorageAdapter:
         clean = validate_storage_key(object_path)
         return "/".join(quote(part, safe="") for part in clean.split("/"))
 
-    def upload_bytes(self, object_path: str, content: bytes, content_type: str) -> str:
+    def upload_bytes(
+        self,
+        object_path: str,
+        content: bytes,
+        content_type: str,
+        *,
+        upsert: bool = False,
+    ) -> str:
         self._require_configured()
         clean = validate_storage_key(object_path)
         max_supabase_bytes = 50 * 1024 * 1024  # Supabase Free plan per-file limit
@@ -103,7 +162,7 @@ class SupabaseStorageAdapter:
                     headers=self._headers(
                         {
                             "Content-Type": content_type,
-                            "x-upsert": "true",
+                            "x-upsert": "true" if upsert else "false",
                         }
                     ),
                     content=content,
@@ -112,11 +171,26 @@ class SupabaseStorageAdapter:
             raise StorageError(f"Supabase upload request failed: {_redact_supabase_error(str(exc))[:200]}") from exc
 
         if resp.status_code >= 400:
-            raise StorageError(
-                f"Supabase Storage upload failed (HTTP {resp.status_code}): "
-                f"{_redact_supabase_error(resp.text)[:200]}"
-            )
+            raise StorageError(_format_supabase_http_error("upload", resp, key_format=self.key_format))
         return clean
+
+    def object_exists(self, object_path: str) -> bool:
+        self._require_configured()
+        clean = validate_storage_key(object_path)
+        url = f"{self.base_url}/storage/v1/object/{quote(self.bucket, safe='')}/{self._encode_path(clean)}"
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.head(url, headers=self._headers())
+        except Exception as exc:
+            raise StorageError(f"Supabase exists check failed: {_redact_supabase_error(str(exc))[:200]}") from exc
+
+        if resp.status_code == 200:
+            return True
+        if resp.status_code in (400, 404):
+            body_lower = (resp.text or "").lower()
+            if resp.status_code == 404 or not body_lower or "not_found" in body_lower or "not found" in body_lower:
+                return False
+        raise StorageError(_format_supabase_http_error("exists check", resp, key_format=self.key_format))
 
     def download_bytes(self, object_path: str) -> Optional[bytes]:
         self._require_configured()
@@ -134,10 +208,7 @@ class SupabaseStorageAdapter:
             if resp.status_code == 404 or "not_found" in body_lower or "not found" in body_lower:
                 return None
         if resp.status_code >= 400:
-            raise StorageError(
-                f"Supabase Storage download failed (HTTP {resp.status_code}): "
-                f"{_redact_supabase_error(resp.text)[:200]}"
-            )
+            raise StorageError(_format_supabase_http_error("download", resp, key_format=self.key_format))
         return resp.content
 
     def delete_object(self, object_path: str) -> bool:
@@ -158,10 +229,8 @@ class SupabaseStorageAdapter:
 
         if resp.status_code >= 400 and resp.status_code != 404:
             logger.warning(
-                "Supabase Storage delete returned HTTP %d for '%s': %s",
-                resp.status_code,
-                clean,
-                _redact_supabase_error(resp.text)[:200],
+                "%s",
+                _format_supabase_http_error(f"delete '{clean}'", resp, key_format=self.key_format),
             )
             return False
         return True
@@ -182,10 +251,7 @@ class SupabaseStorageAdapter:
             raise StorageError(f"Failed creating signed URL: {_redact_supabase_error(str(exc))[:200]}") from exc
 
         if resp.status_code >= 400:
-            raise StorageError(
-                f"Supabase signed URL creation failed (HTTP {resp.status_code}): "
-                f"{_redact_supabase_error(resp.text)[:200]}"
-            )
+            raise StorageError(_format_supabase_http_error("signed URL creation", resp, key_format=self.key_format))
         data = resp.json()
         signed_path = data.get("signedURL") or data.get("signedUrl") or ""
         if not signed_path:
@@ -285,11 +351,20 @@ class StorageService:
             safe_name += ".pdf"
         return validate_storage_key(f"{user_id}/{project_id}/{paper_id}/{safe_name}")
 
-    def save_pdf(self, user_id: str, project_id: str, paper_id: str, filename: str, content: bytes) -> str:
+    def save_pdf(
+        self,
+        user_id: str,
+        project_id: str,
+        paper_id: str,
+        filename: str,
+        content: bytes,
+        *,
+        upsert: bool = False,
+    ) -> str:
         rel_key = self.build_pdf_key(user_id, project_id, paper_id, filename)
 
         if self._is_supabase():
-            return self.supabase.upload_bytes(rel_key, content, "application/pdf")
+            return self.supabase.upload_bytes(rel_key, content, "application/pdf", upsert=upsert)
 
         if self._s3_enabled():
             self._put_s3(f"uploads/{rel_key}", content, "application/pdf")
@@ -360,6 +435,7 @@ class StorageService:
         *,
         user_id: Optional[str] = None,
         project_id: Optional[str] = None,
+        upsert: bool = False,
     ) -> str:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
@@ -367,7 +443,7 @@ class StorageService:
             if not user_id or not project_id:
                 raise StorageError("user_id and project_id are required for isolated Supabase extracted text storage.")
             rel_key = self.build_extracted_text_key(paper_id, user_id=user_id, project_id=project_id)
-            return self.supabase.upload_bytes(rel_key, raw, "application/json")
+            return self.supabase.upload_bytes(rel_key, raw, "application/json", upsert=upsert)
 
         rel_key = f"{paper_id}.json"
         if self._s3_enabled():
@@ -444,7 +520,15 @@ class StorageService:
         safe_name = sanitize_filename(filename)
         return validate_storage_key(f"{user_id}/{project_id}/reports/{safe_name}")
 
-    def save_report(self, user_id: str, project_id: str, filename: str, content: bytes) -> str:
+    def save_report(
+        self,
+        user_id: str,
+        project_id: str,
+        filename: str,
+        content: bytes,
+        *,
+        upsert: bool = False,
+    ) -> str:
         safe_name = sanitize_filename(filename)
         content_type = (
             "application/pdf"
@@ -454,7 +538,7 @@ class StorageService:
 
         if self._is_supabase():
             cloud_key = self.build_report_key(user_id, project_id, safe_name)
-            return self.supabase.upload_bytes(cloud_key, content, content_type)
+            return self.supabase.upload_bytes(cloud_key, content, content_type, upsert=upsert)
 
         rel_key = f"{user_id}/{project_id}/{safe_name}"
         if self._s3_enabled():

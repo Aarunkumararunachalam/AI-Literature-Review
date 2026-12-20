@@ -63,7 +63,12 @@ ScholarForge AI preserves full local development without breaking ChromaDB or Se
 #### A3. Copy Supabase Credentials (Backend ONLY)
 1. **Project Settings → API**:
    - Copy **Project URL** → `SUPABASE_URL`
-   - Copy **service_role** secret key → `SUPABASE_SERVICE_ROLE_KEY` (**never** put this in Vercel/React!)
+   - Copy your **secret** API key (`sb_secret_...`) or legacy `service_role` JWT → `SUPABASE_SERVICE_ROLE_KEY` (**never** use an `sb_publishable_...` / `anon` key, and **never** put this in Vercel/React!)
+   - **Authentication header behavior (important):**
+     - New `sb_secret_...` keys are **not** JWTs — `SupabaseStorageAdapter` sends them via the **`apikey` header only** (no `Authorization: Bearer`).
+     - Legacy `service_role` JWTs (`eyJ...`) are sent via both `apikey` and `Authorization: Bearer`.
+     - Publishable keys (`sb_publishable_...`) are rejected upfront because they cannot bypass private bucket RLS.
+     - Uploads default to **`x-upsert: false`** so Supabase Storage performs a strict `INSERT` without unnecessary overwrite/`SELECT`/`UPDATE` policy requirements.
 2. **Project Settings → Database → Connection string (URI)**:
    - Choose **Transaction pooler** (recommended for IPv4 compatibility on Render Free, port `6543`) or **Session pooler** (`5432`) and append `?sslmode=require`:
      ```text
@@ -210,18 +215,41 @@ Run these checks in order after Render and Vercel are live:
 
 ---
 
-## 5. Honest Verification Matrix (Pre-Deployment Local Audit)
+## 5. Troubleshooting: Supabase Storage `403 new row violates row-level security policy`
+
+### Root Cause
+When uploading to the private bucket `scholarforge-files` using Supabase's newer secret API key format (`sb_secret_...`), the previous `SupabaseStorageAdapter` had two issues:
+1. It unconditionally sent **`Authorization: Bearer <sb_secret_...>`** even though `sb_secret_...` keys are **not JWTs**.
+2. It unconditionally sent **`x-upsert: true`**, which forces Supabase Storage to execute an `INSERT ... ON CONFLICT DO UPDATE RETURNING *` requiring overwrite/`SELECT`/`UPDATE` permissions instead of a simple `INSERT`.
+
+### Fixes Applied
+- Added `classify_supabase_key_format()` (returns `empty`, `sb_secret`, `sb_publishable`, `legacy_jwt`, or `other` — never logs the key).
+- Updated `SupabaseStorageAdapter._headers()` in `backend/app/services/storage_service.py` to send **`apikey` only** for `sb_secret_...` keys (and preserve `apikey` + `Authorization: Bearer` for legacy `service_role` JWTs).
+- Rejected `sb_publishable_...` keys upfront with an actionable `StorageError`.
+- Changed `upload_bytes()` default to **`x-upsert: false`**.
+- Added `object_exists()` (`HEAD`) check and orphan PDF cleanup when extracted-text upload fails in `papers.py`; `attach-pdf` deletes previous objects before saving replacements with `upsert=False`.
+- Expanded `_redact_supabase_error()` to redact `sb_secret_...`, `sb_publishable_...`, and JWT strings.
+- Added safe live diagnostic script: `backend/scripts/check_supabase_storage.py` (never prints credentials).
+
+To run the diagnostic directly on Render Shell (or locally with Supabase env vars exported):
+```bash
+cd backend
+python scripts/check_supabase_storage.py
+```
+
+---
+
+## 6. Honest Verification Matrix
 
 | Check | Status | Method / Notes |
 |---|---|---|
-| Local backend test suite (`pytest`, excluding Playwright & live Gemini tests) | **Passed (27/27)** | Includes auth, projects, papers/PDF, citations, analysis, reports, search, local ChromaDB RAG, Gemini failover, and new cloud adapter tests |
+| Local backend test suite (`pytest`, excluding Playwright & live Gemini tests) | **Passed (29/29)** | Earlier 27/27 + 2 new tests in `test_cloud_adapters.py` (`10/10` passed in latest run) verifying `sb_secret_` header separation, legacy JWT compat, `sb_publishable_` rejection, `x-upsert: false`, `object_exists`, secret redaction, 403 RLS hint, and orphan cleanup |
 | `backend/app/services/rag_service.py` restoration & syntax | **Passed** | Restored from Git HEAD (`12,256 bytes`), refactored cleanly, passed `py_compile` and tests |
 | Production lazy-import check (no `torch`, `sentence_transformers`, `chromadb`, `mongomock`, `fitz`, `reportlab`, `docx` at startup) | **Passed** | Verified via isolated subprocess in `test_cloud_adapters.py` |
 | `GeminiEmbeddingProvider` (batching, L2 norm, 768 dims, caching, retries, RPD/auth/404 handling, no text fallback) | **Passed (mocked)** | Not called live to avoid wasting Gemini quota |
-| `PgVectorStore` (parameterized SQL, `user_id`/`project_id` isolation, model/dim filters, delete scoping, redaction) | **Passed (mocked)** | Live test pending `SUPABASE_DB_URL` credentials |
-| `SupabaseStorageAdapter` (isolated paths, upload/download/delete, signed URL, no local writes, 50 MB cap, path traversal rejection) | **Passed (mocked)** | Live test pending `SUPABASE_URL` & `SUPABASE_SERVICE_ROLE_KEY` |
+| `PgVectorStore` (parameterized SQL, `user_id`/`project_id` isolation, model/dim filters, delete scoping, redaction) | **Passed (mocked)** | Live pgvector insert/search pending end-to-end test after upload fix |
+| `SupabaseStorageAdapter` (isolated paths, `apikey`-only for `sb_secret_`, `x-upsert: false`, upload/exists/download/delete, signed URL, no local writes, 50 MB cap) | **Passed (mocked)** | Live probe pending Render redeploy / `SUPABASE_*` env vars (`check_supabase_storage.py` safely skipped locally because local `.env` has no Supabase keys) |
 | Frontend production build (`npm run build`) & `dist/` secret/localhost audit | **Passed** | Clean build (`vite build` exit 0); only `axios`'s internal non-browser fallback `"http://localhost"` and static UI help text mentioning `GEMINI_API_KEY` |
-| Live MongoDB Atlas ping from current machine | **Failed (`ServerSelectionTimeoutError`)** | Check Atlas IP Access List / cluster paused state / local network firewall before Render launch |
-| Live Supabase Storage & pgvector end-to-end | **Not Yet Tested** | Supabase credentials are not configured in local `.env` |
-| Live Render Free deployment & restart persistence | **Not Yet Tested** | Manual deployment required |
-| Live Vercel → Render CORS handshake | **Not Yet Tested** | Pending manual Render deployment and setting `VITE_API_BASE_URL` on Vercel |
+| Deployed Render `/api/health` (`https://ai-literature-review.onrender.com/api/health`) | **Passed (live)** | Returned `status: "ok"`, `environment: "production"`, `database_mode: "mongodb"`, `database_connected: true`, `storage_backend: "supabase"`, `vector_backend: "pgvector"`, `embedding_model: "gemini-embedding-001"`, `embedding_dimensions: 768` |
+| Live MongoDB Atlas ping from current local machine | **Failed (`ServerSelectionTimeoutError`)** | Local network/IP allowlist issue only; MongoDB Atlas **is connected** live on Render |
+| Live Supabase PDF upload → PyMuPDF → Gemini embeddings → pgvector → RAG answer → report download | **Not Yet Verified Live** | Push this fix to trigger Render auto-deploy, then verify live upload & workflow using one small PDF |
