@@ -3,7 +3,6 @@ import re
 from typing import Optional
 
 import certifi
-import mongomock
 from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
@@ -67,6 +66,8 @@ class DatabaseManager:
                 ) from exc
 
         if settings.ALLOW_LOCAL_DB_FALLBACK:
+            import mongomock
+
             logger.warning(
                 "MONGODB_URI is unset; using in-memory mongomock fallback database. Configure MONGODB_URI for persistent MongoDB Atlas storage."
             )

@@ -174,12 +174,20 @@ export default function SettingsPage() {
               ))}
 
               <div className="p-3 rounded-lg bg-[#F8FAFC] border border-slate-200 text-xs space-y-1.5 text-slate-600">
+                <div><strong>Environment:</strong> {envStatus.environment || 'development'}</div>
                 <div><strong>Gemini Primary Model:</strong> {envStatus.gemini_model || 'gemini-3.8-flash'}</div>
                 <div><strong>Gemini Fallback Models:</strong> {envStatus.gemini_fallback_models || 'gemini-3.5-flash-lite,gemini-3.7-flash,gemini-4-hydrogen'}</div>
-                <div><strong>Embedding Model:</strong> {envStatus.embedding_model}</div>
-                <div><strong>Storage Backend:</strong> {envStatus.storage_backend}</div>
+                <div><strong>Vector Backend:</strong> {envStatus.vector_backend || 'chroma'}</div>
+                <div><strong>Embedding Model:</strong> {envStatus.embedding_model} ({envStatus.embedding_dimensions || 384} dims)</div>
+                <div><strong>Storage Backend:</strong> {envStatus.storage_backend}{envStatus.supabase_storage_bucket ? ` (${envStatus.supabase_storage_bucket})` : ''}</div>
+                {envStatus.storage_quota_mb ? (
+                  <div><strong>Cloud Storage Usage:</strong> {envStatus.storage_used_mb} MB / {envStatus.storage_quota_mb} MB</div>
+                ) : null}
                 <div><strong>Max Upload Size:</strong> {envStatus.max_upload_size_mb} MB</div>
                 <div><strong>Max Papers per Project:</strong> {envStatus.max_papers_per_project}</div>
+                {envStatus.ai_rate_limit_per_minute ? (
+                  <div><strong>AI Rate Limit:</strong> {envStatus.ai_rate_limit_per_minute} requests / min / user</div>
+                ) : null}
               </div>
             </div>
           )}

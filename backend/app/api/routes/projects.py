@@ -108,11 +108,11 @@ def delete_project(
     # Clean up stored files
     for paper in db["papers"].find({"project_id": pid}):
         storage_service.delete_pdf(paper.get("storage_key"))
-        storage_service.delete_extracted_text(str(paper["_id"]))
+        storage_service.delete_extracted_text(str(paper["_id"]), user_id=user_id, project_id=pid)
     for rep in db["reports"].find({"project_id": pid}):
         storage_service.delete_report(rep.get("file_reference"))
 
-    rag_service.delete_project_index(pid)
+    rag_service.delete_project_index(pid, user_id=user_id)
 
     for col in (
         "papers",

@@ -24,12 +24,17 @@ limiter = Limiter(key_func=get_remote_address)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings.ensure_directories()
-    if settings.ENVIRONMENT.lower() == "production" and (
-        not settings.JWT_SECRET
-        or settings.JWT_SECRET == "dev-only-insecure-secret-change-in-production"
-        or len(settings.JWT_SECRET) < 16
-    ):
-        raise RuntimeError("Unsafe JWT_SECRET in production environment. Set a strong JWT_SECRET (>=16 chars).")
+    if settings.is_production:
+        if (
+            not settings.JWT_SECRET
+            or settings.JWT_SECRET == "dev-only-insecure-secret-change-in-production"
+            or len(settings.JWT_SECRET) < 16
+        ):
+            raise RuntimeError("Unsafe JWT_SECRET in production environment. Set a strong JWT_SECRET (>=16 chars).")
+        if settings.ALLOW_LOCAL_DB_FALLBACK:
+            logger.warning("ALLOW_LOCAL_DB_FALLBACK is true in production. Set it to false for cloud deployment.")
+        if not settings.cors_origins:
+            logger.warning("No CORS_ALLOWED_ORIGINS/FRONTEND_URL configured for production.")
     try:
         db_manager.connect()
     except DatabaseUnavailableError as exc:
@@ -85,8 +90,13 @@ def health_check():
         "status": "ok" if (db_manager.is_connected or db_manager.is_mock) else "degraded",
         "app": settings.APP_NAME,
         "version": settings.APP_VERSION,
+        "environment": settings.ENVIRONMENT,
         "database_mode": db_mode,
         "database_connected": db_manager.is_connected,
+        "storage_backend": settings.STORAGE_BACKEND,
+        "vector_backend": settings.RAG_VECTOR_BACKEND,
+        "embedding_model": settings.effective_embedding_model,
+        "embedding_dimensions": settings.effective_embedding_dimensions,
         "ai_provider": settings.AI_PROVIDER,
         "gemini_model": settings.GEMINI_MODEL,
         "gemini_fallback_models": settings.GEMINI_FALLBACK_MODELS,

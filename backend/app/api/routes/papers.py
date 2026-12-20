@@ -1,4 +1,6 @@
+import gc
 import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
@@ -10,13 +12,31 @@ from pymongo.database import Database
 from app.api.deps import get_current_user, get_owned_paper, get_owned_project, log_activity, serialize_doc
 from app.core.config import settings
 from app.core.database import get_database
+from app.core.limits import StorageQuotaError, check_storage_quota, document_concurrency_guard
 from app.core.security import sanitize_filename
 from app.services.pdf_service import PDFValidationError, pdf_service
 from app.services.rag_service import rag_service
 from app.services.search_service import normalize_title
-from app.services.storage_service import storage_service
+from app.services.storage_service import StorageError, storage_service
 
 router = APIRouter(prefix="/api/papers", tags=["Papers & PDF Processing"])
+
+
+async def _read_upload_bounded(up_file: UploadFile, max_bytes: int, filename: str) -> bytes:
+    """Read upload in 1 MB chunks and abort early before blowing up 512 MB RAM."""
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await up_file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise PDFValidationError(
+                f"'{filename}' exceeds the maximum allowed size of {settings.effective_max_upload_mb} MB."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
@@ -32,6 +52,11 @@ async def upload_papers(
 
     if not files:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please select at least one PDF file.")
+    if len(files) > settings.MAX_UPLOAD_FILES_PER_REQUEST:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"You can upload at most {settings.MAX_UPLOAD_FILES_PER_REQUEST} PDF(s) per request.",
+        )
 
     existing_papers = list(db["papers"].find({"project_id": pid}))
     current_count = len(existing_papers)
@@ -56,14 +81,18 @@ async def upload_papers(
 
     for up_file in files:
         filename = up_file.filename or "document.pdf"
+        content = b""
+        extracted = None
         try:
-            content = await up_file.read()
+            content = await _read_upload_bounded(up_file, settings.max_upload_bytes, filename)
             file_hash = hashlib.sha256(content).hexdigest()
             if file_hash in existing_hashes:
                 errors.append({"filename": filename, "error": "Duplicate PDF file already exists in this project."})
                 continue
 
-            extracted = pdf_service.extract_from_bytes(content, filename)
+            with document_concurrency_guard.acquire():
+                extracted = pdf_service.extract_from_bytes(content, filename)
+
             norm_title = normalize_title(extracted["title"])
             if norm_title and norm_title in existing_titles:
                 errors.append(
@@ -71,10 +100,13 @@ async def upload_papers(
                 )
                 continue
 
+            extracted_size = len(json.dumps(extracted, ensure_ascii=False).encode("utf-8"))
+            check_storage_quota(db, len(content) + extracted_size)
+
             paper_oid = ObjectId()
             paper_id = str(paper_oid)
             storage_key = storage_service.save_pdf(user_id, pid, paper_id, filename, content)
-            storage_service.save_extracted_text(paper_id, extracted)
+            storage_service.save_extracted_text(paper_id, extracted, user_id=user_id, project_id=pid)
 
             paper_doc = {
                 "_id": paper_oid,
@@ -93,6 +125,7 @@ async def upload_papers(
                 "filename": filename,
                 "file_hash": file_hash,
                 "file_size_bytes": len(content),
+                "extracted_text_size_bytes": extracted_size,
                 "keywords": extracted["keywords"],
                 "storage_key": storage_key,
                 "pdf_path": storage_key,
@@ -107,10 +140,16 @@ async def upload_papers(
             if norm_title:
                 existing_titles.add(norm_title)
             uploaded_results.append(serialize_doc(paper_doc))
-        except PDFValidationError as exc:
+        except (PDFValidationError, StorageQuotaError, StorageError) as exc:
             errors.append({"filename": filename, "error": str(exc)})
+        except HTTPException as exc:
+            errors.append({"filename": filename, "error": str(exc.detail)})
         except Exception as exc:
             errors.append({"filename": filename, "error": f"Unexpected extraction error: {exc}"})
+        finally:
+            content = b""
+            extracted = None
+            gc.collect()
 
     if uploaded_results:
         db["research_projects"].update_one({"_id": project["_id"]}, {"$set": {"updated_at": now}})
@@ -161,7 +200,11 @@ def get_paper_detail(
     summary = db["summaries"].find_one({"paper_id": str(paper["_id"])})
     data["summary"] = serialize_doc(summary) if summary else None
     if include_text:
-        extracted = storage_service.load_extracted_text(str(paper["_id"]))
+        extracted = storage_service.load_extracted_text(
+            str(paper["_id"]),
+            user_id=str(current_user["_id"]),
+            project_id=str(paper["project_id"]),
+        )
         data["extracted"] = extracted
     return data
 
@@ -179,19 +222,28 @@ async def attach_manual_pdf_to_paper(
     pid = paper["project_id"]
     filename = file.filename or "paper.pdf"
 
-    content = await file.read()
     try:
-        extracted = pdf_service.extract_from_bytes(content, filename)
+        content = await _read_upload_bounded(file, settings.max_upload_bytes, filename)
+        with document_concurrency_guard.acquire():
+            extracted = pdf_service.extract_from_bytes(content, filename)
+        extracted_size = len(json.dumps(extracted, ensure_ascii=False).encode("utf-8"))
+        prev_bytes = int(paper.get("file_size_bytes") or 0) + int(paper.get("extracted_text_size_bytes") or 0)
+        check_storage_quota(db, len(content) + extracted_size, replace_bytes=prev_bytes)
+        storage_key = storage_service.save_pdf(user_id, pid, paper_id, filename, content)
+        storage_service.save_extracted_text(paper_id, extracted, user_id=user_id, project_id=pid)
     except PDFValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except StorageQuotaError as exc:
+        raise HTTPException(status_code=status.HTTP_507_INSUFFICIENT_STORAGE, detail=str(exc))
+    except StorageError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
-    storage_key = storage_service.save_pdf(user_id, pid, paper_id, filename, content)
-    storage_service.save_extracted_text(paper_id, extracted)
     updates = {
         "storage_key": storage_key,
         "pdf_path": storage_key,
         "filename": filename,
         "file_size_bytes": len(content),
+        "extracted_text_size_bytes": extracted_size,
         "page_count": extracted["page_count"],
         "extracted_text_status": extracted["extracted_text_status"],
         "status_message": extracted["status_message"],
@@ -212,7 +264,10 @@ def download_paper_pdf(
 ):
     paper = get_owned_paper(paper_id, current_user, db)
     storage_key = paper.get("storage_key")
-    pdf_bytes = storage_service.read_pdf_bytes(storage_key) if storage_key else None
+    try:
+        pdf_bytes = storage_service.read_pdf_bytes(storage_key) if storage_key else None
+    except StorageError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
     if not pdf_bytes:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No PDF file stored for this paper.")
     fname = sanitize_filename(paper.get("filename") or "research_paper.pdf")
@@ -223,6 +278,33 @@ def download_paper_pdf(
     )
 
 
+@router.get("/{paper_id}/signed-url")
+def get_paper_signed_url(
+    paper_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
+):
+    """Return a short-lived signed download URL when using private Supabase Storage."""
+    paper = get_owned_paper(paper_id, current_user, db)
+    storage_key = paper.get("storage_key")
+    if not storage_key:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No PDF file stored for this paper.")
+    try:
+        signed_url = storage_service.create_signed_download_url(storage_key)
+    except StorageError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+    if not signed_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Signed URLs are only available when STORAGE_BACKEND=supabase. Use /download instead.",
+        )
+    return {
+        "paper_id": paper_id,
+        "signed_url": signed_url,
+        "expires_in_seconds": settings.SUPABASE_SIGNED_URL_EXPIRE_SECONDS,
+    }
+
+
 @router.delete("/{paper_id}")
 def delete_paper(
     paper_id: str,
@@ -230,10 +312,11 @@ def delete_paper(
     db: Database = Depends(get_database),
 ):
     paper = get_owned_paper(paper_id, current_user, db)
+    user_id = str(current_user["_id"])
     pid = paper["project_id"]
     storage_service.delete_pdf(paper.get("storage_key"))
-    storage_service.delete_extracted_text(paper_id)
-    rag_service.delete_paper_chunks(pid, paper_id)
+    storage_service.delete_extracted_text(paper_id, user_id=user_id, project_id=pid)
+    rag_service.delete_paper_chunks(pid, paper_id, user_id=user_id)
 
     db["summaries"].delete_many({"paper_id": paper_id})
     db["peer_reviews"].delete_many({"paper_id": paper_id})

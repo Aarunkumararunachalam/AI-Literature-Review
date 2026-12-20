@@ -56,6 +56,16 @@ def sanitize_filename(filename: str) -> str:
     return cleaned[:120] or "document.pdf"
 
 
+def validate_storage_key(key: str) -> str:
+    """Reject empty keys, null bytes, backslashes, leading slashes, or path traversal."""
+    if not key or "\x00" in key or "\\" in key:
+        raise ValueError("Invalid storage key.")
+    normalized = key.strip()
+    if not normalized or normalized.startswith("/") or ".." in normalized.split("/"):
+        raise ValueError("Unsafe storage key rejected.")
+    return normalized
+
+
 def sanitize_untrusted_text(text: str) -> str:
     """Neutralize common prompt-injection delimiters in untrusted document content."""
     if not text:

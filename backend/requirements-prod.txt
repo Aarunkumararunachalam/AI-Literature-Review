@@ -1,0 +1,23 @@
+# ScholarForge AI — Lean Production Requirements for Render Free (512 MB RAM)
+# Excludes heavy local-only packages: torch, sentence-transformers, chromadb, mongomock, pytest, pytesseract, pillow, boto3.
+# Use backend/requirements.txt for local development with ChromaDB + SentenceTransformers.
+
+fastapi==0.128.8
+uvicorn[standard]==0.39.0
+pydantic==2.13.5
+pydantic-settings==2.11.0
+email-validator==2.2.0
+pymongo[srv]>=4.10.0
+certifi>=2024.0.0
+psycopg[binary]>=3.2.0
+langchain-text-splitters>=0.3.0,<1.0.0
+PyMuPDF>=1.24.0
+google-genai>=1.0.0
+reportlab>=4.2.0,<5.0.0
+python-docx>=1.1.0
+python-multipart>=0.0.12
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+bcrypt==4.0.1
+httpx>=0.27.0
+slowapi>=0.1.9

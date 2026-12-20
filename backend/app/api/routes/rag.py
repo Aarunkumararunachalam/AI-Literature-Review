@@ -7,9 +7,12 @@ from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_owned_project, log_activity, parse_object_id, serialize_doc
 from app.core.database import get_database
+from app.core.limits import document_concurrency_guard, enforce_ai_rate_limit
 from app.models.schemas import RagChatRequest, RagIndexRequest
 from app.services.ai_service import AIConfigurationError, AIProviderError, AIQuotaError, ai_service
 from app.services.rag_service import rag_service
+from app.services.storage_service import StorageError
+from app.services.vector_store import VectorStoreError
 
 router = APIRouter(prefix="/api/rag", tags=["RAG Research Chat"])
 
@@ -24,7 +27,8 @@ def index_project_documents(
     project = get_owned_project(project_id, current_user, db)
     pid = str(project["_id"])
     user_id = str(current_user["_id"])
-    papers = list(db["papers"].find({"project_id": pid}))
+    enforce_ai_rate_limit(user_id)
+    papers = list(db["papers"].find({"project_id": pid, "user_id": user_id}))
     if not papers:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -35,19 +39,50 @@ def index_project_documents(
     chunk_size = payload.chunk_size or prefs.get("rag_chunk_size")
     chunk_overlap = payload.chunk_overlap if payload.chunk_overlap is not None else prefs.get("rag_chunk_overlap")
 
-    result = rag_service.index_project_papers(
-        user_id=user_id,
-        project_id=pid,
-        papers=papers,
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
+    try:
+        with document_concurrency_guard.acquire():
+            result = rag_service.index_project_papers(
+                user_id=user_id,
+                project_id=pid,
+                papers=papers,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                previous_index_meta=project.get("rag_index_meta"),
+            )
+    except AIConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except AIQuotaError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
+    except (AIProviderError, VectorStoreError, StorageError) as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+
+    db["research_projects"].update_one(
+        {"_id": project["_id"]},
+        {
+            "$set": {
+                "rag_index_meta": {
+                    "vector_backend": result["vector_backend"],
+                    "embedding_model": result["embedding_model"],
+                    "embedding_dimensions": result["embedding_dimensions"],
+                    "total_chunks": result["total_chunks"],
+                    "indexed_papers": result["indexed_papers"],
+                    "indexed_at": result["indexed_at"],
+                },
+                "updated_at": result["indexed_at"],
+            }
+        },
     )
+
+    backend_label = "Supabase pgvector" if result["vector_backend"] == "pgvector" else "ChromaDB"
     log_activity(
         db,
         user_id=user_id,
         project_id=pid,
         action="rag_indexed",
-        description=f"Indexed {result['indexed_papers']} papers ({result['total_chunks']} chunks) into ChromaDB",
+        description=(
+            f"Indexed {result['indexed_papers']} papers ({result['total_chunks']} chunks) "
+            f"into {backend_label} ({result['embedding_model']})"
+        ),
     )
     return result
 
@@ -61,6 +96,7 @@ def rag_chat(
     project = get_owned_project(payload.project_id, current_user, db)
     pid = str(project["_id"])
     user_id = str(current_user["_id"])
+    enforce_ai_rate_limit(user_id)
 
     if payload.paper_id:
         p_oid = parse_object_id(payload.paper_id, "paper")
@@ -105,7 +141,7 @@ def rag_chat(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except AIQuotaError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
-    except AIProviderError as exc:
+    except (AIProviderError, VectorStoreError, StorageError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
     user_msg = {

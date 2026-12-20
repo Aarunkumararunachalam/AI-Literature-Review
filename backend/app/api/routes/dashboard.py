@@ -6,6 +6,7 @@ from pymongo.database import Database
 from app.api.deps import get_current_user, serialize_doc
 from app.core.config import settings
 from app.core.database import db_manager, get_database
+from app.core.limits import get_tracked_storage_bytes
 from app.core.tasks import task_tracker
 from app.models.schemas import UserPreferencesUpdate
 from app.services.ai_service import ai_service
@@ -80,8 +81,12 @@ def get_task_status(
 @router.get("/api/settings/status")
 def get_system_and_user_settings(
     current_user: Dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
 ):
     prefs = current_user.get("preferences") or {}
+    used_mb = round(get_tracked_storage_bytes(db) / (1024 * 1024), 2)
+    supabase_storage_configured = bool(settings.SUPABASE_URL.strip() and settings.SUPABASE_SERVICE_ROLE_KEY.strip())
+    supabase_db_configured = bool(settings.SUPABASE_DB_URL.strip())
     return {
         "preferences": {
             "preferred_ai_provider": prefs.get("preferred_ai_provider", settings.AI_PROVIDER),
@@ -91,6 +96,7 @@ def get_system_and_user_settings(
             "rag_chunk_overlap": prefs.get("rag_chunk_overlap", settings.RAG_CHUNK_OVERLAP),
         },
         "environment_status": {
+            "environment": settings.ENVIRONMENT,
             "ai_provider": settings.AI_PROVIDER,
             "gemini_model": settings.GEMINI_MODEL,
             "gemini_fallback_models": settings.GEMINI_FALLBACK_MODELS,
@@ -103,10 +109,18 @@ def get_system_and_user_settings(
                 if db_manager.is_mock
                 else ("mongodb" if db_manager.is_connected else "mongodb_unavailable")
             ),
-            "embedding_model": settings.EMBEDDING_MODEL,
-            "max_upload_size_mb": settings.MAX_UPLOAD_SIZE_MB,
+            "vector_backend": settings.RAG_VECTOR_BACKEND,
+            "embedding_model": settings.effective_embedding_model,
+            "embedding_dimensions": settings.effective_embedding_dimensions,
+            "max_upload_size_mb": settings.effective_max_upload_mb,
             "max_papers_per_project": settings.MAX_PAPERS_PER_PROJECT,
             "storage_backend": settings.STORAGE_BACKEND,
+            "supabase_storage_configured": supabase_storage_configured,
+            "supabase_db_configured": supabase_db_configured,
+            "supabase_storage_bucket": settings.SUPABASE_STORAGE_BUCKET if settings.STORAGE_BACKEND.lower() == "supabase" else None,
+            "storage_used_mb": used_mb,
+            "storage_quota_mb": settings.SUPABASE_STORAGE_QUOTA_MB if settings.STORAGE_BACKEND.lower() == "supabase" else None,
+            "ai_rate_limit_per_minute": settings.AI_RATE_LIMIT_PER_MINUTE,
         },
         "gemini_status": ai_service.get_status_summary(),
     }

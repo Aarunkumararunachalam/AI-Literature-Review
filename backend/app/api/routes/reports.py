@@ -7,11 +7,13 @@ from fastapi.responses import Response
 from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_owned_project, log_activity, parse_object_id, serialize_doc
+from app.core.config import settings
 from app.core.database import get_database
+from app.core.limits import StorageQuotaError, check_storage_quota, document_concurrency_guard
 from app.core.security import sanitize_filename
 from app.models.schemas import ReportGenerateRequest
 from app.services.report_service import report_service
-from app.services.storage_service import storage_service
+from app.services.storage_service import StorageError, storage_service
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
 
@@ -108,17 +110,24 @@ def generate_report(
 
     report_payload = _assemble_report_payload(db, project, payload)
 
-    if payload.format == "pdf":
-        file_bytes = report_service.generate_pdf_bytes(report_payload)
-        ext = "pdf"
-    else:
-        file_bytes = report_service.generate_docx_bytes(report_payload)
-        ext = "docx"
+    with document_concurrency_guard.acquire():
+        if payload.format == "pdf":
+            file_bytes = report_service.generate_pdf_bytes(report_payload)
+            ext = "pdf"
+        else:
+            file_bytes = report_service.generate_docx_bytes(report_payload)
+            ext = "docx"
 
     report_oid = ObjectId()
     report_id = str(report_oid)
     filename = f"{payload.report_type}_{report_id}.{ext}"
-    file_ref = storage_service.save_report(user_id, pid, filename, file_bytes)
+    try:
+        check_storage_quota(db, len(file_bytes))
+        file_ref = storage_service.save_report(user_id, pid, filename, file_bytes)
+    except StorageQuotaError as exc:
+        raise HTTPException(status_code=status.HTTP_507_INSUFFICIENT_STORAGE, detail=str(exc))
+    except StorageError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
     now = datetime.now(timezone.utc).isoformat()
     doc = {
@@ -188,7 +197,10 @@ def download_report(
     if str(rep["user_id"]) != str(current_user["_id"]):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unauthorized access to report.")
 
-    report_bytes = storage_service.read_report_bytes(rep.get("file_reference", ""))
+    try:
+        report_bytes = storage_service.read_report_bytes(rep.get("file_reference", ""))
+    except StorageError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
     if not report_bytes:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated report file is missing from storage.")
 
@@ -204,6 +216,37 @@ def download_report(
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{safe_fname}"'},
     )
+
+
+@router.get("/{report_id}/signed-url")
+def get_report_signed_url(
+    report_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
+):
+    rep_oid = parse_object_id(report_id, "report")
+    rep = db["reports"].find_one({"_id": rep_oid})
+    if not rep:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+    if str(rep["user_id"]) != str(current_user["_id"]):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unauthorized access to report.")
+    file_ref = rep.get("file_reference")
+    if not file_ref:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated report file is missing from storage.")
+    try:
+        signed_url = storage_service.create_signed_download_url(file_ref)
+    except StorageError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+    if not signed_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Signed URLs are only available when STORAGE_BACKEND=supabase. Use /download instead.",
+        )
+    return {
+        "report_id": report_id,
+        "signed_url": signed_url,
+        "expires_in_seconds": settings.SUPABASE_SIGNED_URL_EXPIRE_SECONDS,
+    }
 
 
 @router.delete("/{report_id}")

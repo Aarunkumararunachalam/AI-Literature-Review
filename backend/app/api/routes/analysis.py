@@ -14,6 +14,7 @@ from app.api.deps import (
     serialize_doc,
 )
 from app.core.database import get_database
+from app.core.limits import enforce_ai_rate_limit
 from app.core.tasks import task_tracker
 from app.models.schemas import (
     CompareRequest,
@@ -65,6 +66,7 @@ def summarize_paper(
 ):
     paper = get_owned_paper(paper_id, current_user, db)
     user_id = str(current_user["_id"])
+    enforce_ai_rate_limit(user_id)
     pid = paper["project_id"]
 
     try:
@@ -156,6 +158,7 @@ def start_batch_summarization(
 ):
     project = get_owned_project(project_id, current_user, db)
     user_id = str(current_user["_id"])
+    enforce_ai_rate_limit(user_id)
     papers = list(db["papers"].find({"project_id": str(project["_id"])}))
     if not papers:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No papers in project to summarize.")
@@ -216,6 +219,7 @@ def compare_project_papers(
     db: Database = Depends(get_database),
 ):
     project = get_owned_project(project_id, current_user, db)
+    enforce_ai_rate_limit(str(current_user["_id"]))
     pid = str(project["_id"])
     papers = _select_project_papers(db, pid, payload.paper_ids)
     if len(papers) < 2:
@@ -276,6 +280,7 @@ def generate_research_gaps(
     db: Database = Depends(get_database),
 ):
     project = get_owned_project(project_id, current_user, db)
+    enforce_ai_rate_limit(str(current_user["_id"]))
     pid = str(project["_id"])
     papers = _select_project_papers(db, pid, payload.paper_ids)
     summaries_map = {
@@ -331,6 +336,7 @@ def generate_literature_survey(
     db: Database = Depends(get_database),
 ):
     project = get_owned_project(project_id, current_user, db)
+    enforce_ai_rate_limit(str(current_user["_id"]))
     pid = str(project["_id"])
     papers = _select_project_papers(db, pid, payload.paper_ids)
     summaries_map = {
@@ -420,6 +426,7 @@ def simulate_peer_review(
     db: Database = Depends(get_database),
 ):
     paper = get_owned_paper(paper_id, current_user, db)
+    enforce_ai_rate_limit(str(current_user["_id"]))
     try:
         review_data = analysis_service.simulate_peer_review(
             paper,

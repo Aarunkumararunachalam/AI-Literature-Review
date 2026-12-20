@@ -1,73 +1,66 @@
-import logging
-import re
-from typing import Any, Dict, List, Optional
+from __future__ import annotations
 
-import chromadb
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 from app.core.config import settings
 from app.services.ai_service import ai_service
+from app.services.embedding_service import (
+    GeminiEmbeddingProvider,
+    LocalSentenceTransformerProvider,
+)
 from app.services.storage_service import storage_service
+from app.services.vector_store import ChromaVectorStore, PgVectorStore
 
 logger = logging.getLogger(__name__)
 
-
-class EmbeddingProvider:
-    """Lazy-loaded local SentenceTransformers embedding provider."""
-
-    def __init__(self) -> None:
-        self._model = None
-        self._model_name = settings.EMBEDDING_MODEL
-
-    def _get_model(self):
-        if self._model is None:
-            from sentence_transformers import SentenceTransformer
-
-            logger.info("Loading SentenceTransformer embedding model: %s", self._model_name)
-            self._model = SentenceTransformer(self._model_name)
-        return self._model
-
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        if not texts:
-            return []
-        model = self._get_model()
-        vectors = model.encode(texts, show_progress_bar=False, normalize_embeddings=True)
-        return [v.tolist() for v in vectors]
-
-    def embed_query(self, text: str) -> List[float]:
-        model = self._get_model()
-        vector = model.encode([text], show_progress_bar=False, normalize_embeddings=True)[0]
-        return vector.tolist()
+# Backward-compatible alias for any callers importing EmbeddingProvider directly
+EmbeddingProvider = LocalSentenceTransformerProvider
 
 
 class RAGService:
-    """LangChain + SentenceTransformers + ChromaDB Retrieval-Augmented Generation pipeline."""
+    """
+    Retrieval-Augmented Generation pipeline supporting two environment-selected backends:
+    - LOCAL (`RAG_VECTOR_BACKEND=chroma`): ChromaDB + sentence-transformers/all-MiniLM-L6-v2
+    - CLOUD (`RAG_VECTOR_BACKEND=pgvector`): Supabase pgvector + Gemini gemini-embedding-001 (768 dims)
+    """
 
     def __init__(self) -> None:
-        self._client: Optional[chromadb.PersistentClient] = None
-        self.embedder = EmbeddingProvider()
-
-    def _get_client(self) -> chromadb.PersistentClient:
-        if self._client is None:
-            self._client = chromadb.PersistentClient(path=settings.CHROMA_PERSIST_DIRECTORY)
-        return self._client
-
-    def reset_client(self, persist_dir: Optional[str] = None) -> None:
-        target = persist_dir or settings.CHROMA_PERSIST_DIRECTORY
-        self._client = chromadb.PersistentClient(path=target)
+        self.backend: str = settings.RAG_VECTOR_BACKEND.strip().lower()
+        self.vector_store = self._build_vector_store(self.backend)
+        self.embedder = self._build_embedder(self.backend)
 
     @staticmethod
-    def _collection_name(project_id: str) -> str:
-        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", project_id)
-        name = f"proj_{safe}"
-        return name[:60] if len(name) >= 3 else f"proj_{name}_col"
+    def _build_vector_store(backend: str):
+        if backend == "pgvector":
+            return PgVectorStore()
+        return ChromaVectorStore()
 
-    def _get_or_create_collection(self, project_id: str):
-        client = self._get_client()
-        return client.get_or_create_collection(
-            name=self._collection_name(project_id),
-            metadata={"hnsw:space": "cosine"},
+    @staticmethod
+    def _build_embedder(backend: str):
+        if backend == "pgvector":
+            return GeminiEmbeddingProvider()
+        return LocalSentenceTransformerProvider()
+
+    def configure_backend(self, backend: Optional[str] = None) -> None:
+        selected = (backend or settings.RAG_VECTOR_BACKEND).strip().lower()
+        self.backend = selected
+        self.vector_store = self._build_vector_store(selected)
+        self.embedder = self._build_embedder(selected)
+
+    def reset_client(self, persist_dir: Optional[str] = None) -> None:
+        """Backward-compatible helper used by local pytest fixtures."""
+        self.backend = "chroma"
+        self.vector_store = ChromaVectorStore(persist_dir=persist_dir)
+        self.embedder = LocalSentenceTransformerProvider()
+
+    def _current_embedding_identity(self) -> Dict[str, Any]:
+        model_name = getattr(self.embedder, "model_name", None) or getattr(
+            self.embedder, "_model_name", settings.effective_embedding_model
         )
+        dims = getattr(self.embedder, "dimensions", None) or settings.effective_embedding_dimensions
+        return {"model": str(model_name), "dimensions": int(dims)}
 
     def index_project_papers(
         self,
@@ -77,9 +70,15 @@ class RAGService:
         papers: List[Dict[str, Any]],
         chunk_size: Optional[int] = None,
         chunk_overlap: Optional[int] = None,
+        previous_index_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
         c_size = chunk_size or settings.RAG_CHUNK_SIZE
-        c_overlap = min(chunk_overlap if chunk_overlap is not None else settings.RAG_CHUNK_OVERLAP, c_size // 2)
+        c_overlap = min(
+            chunk_overlap if chunk_overlap is not None else settings.RAG_CHUNK_OVERLAP,
+            c_size // 2,
+        )
 
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=c_size,
@@ -87,7 +86,37 @@ class RAGService:
             separators=["\n\n", "\n", ". ", " ", ""],
         )
 
-        collection = self._get_or_create_collection(project_id)
+        emb_info = self._current_embedding_identity()
+        emb_model = emb_info["model"]
+        emb_dims = emb_info["dimensions"]
+
+        # Detect if configured embedding model or dimensionality changed since last index
+        prev_model = None
+        prev_dims = None
+        if previous_index_meta:
+            prev_model = previous_index_meta.get("embedding_model")
+            prev_dims = previous_index_meta.get("embedding_dimensions")
+        if not prev_model:
+            existing_info = self.vector_store.get_project_embedding_info(
+                user_id=user_id, project_id=project_id
+            )
+            if existing_info:
+                prev_model, prev_dims = existing_info
+
+        reindexed_due_to_model_change = False
+        if prev_model and (
+            prev_model != emb_model or (prev_dims and int(prev_dims) != emb_dims)
+        ):
+            logger.info(
+                "Embedding model changed for project %s (%s/%s -> %s/%s); clearing stale vectors.",
+                project_id,
+                prev_model,
+                prev_dims,
+                emb_model,
+                emb_dims,
+            )
+            self.vector_store.delete_project_index(project_id=project_id, user_id=user_id)
+            reindexed_due_to_model_change = True
 
         all_ids: List[str] = []
         all_texts: List[str] = []
@@ -99,13 +128,14 @@ class RAGService:
             paper_id = str(paper["_id"])
             paper_title = paper.get("title") or "Untitled Paper"
 
-            # Remove stale chunks for this paper before re-indexing
-            try:
-                collection.delete(where={"paper_id": paper_id})
-            except Exception:
-                pass
+            if not reindexed_due_to_model_change:
+                self.vector_store.delete_paper_chunks(
+                    project_id=project_id, paper_id=paper_id, user_id=user_id
+                )
 
-            extracted = storage_service.load_extracted_text(paper_id)
+            extracted = storage_service.load_extracted_text(
+                paper_id, user_id=user_id, project_id=project_id
+            )
             pages = (extracted or {}).get("pages") or []
             has_text = any((p.get("text") or "").strip() for p in pages)
 
@@ -146,6 +176,8 @@ class RAGService:
                             "paper_title": paper_title[:250],
                             "page_number": page_num,
                             "chunk_index": paper_chunks,
+                            "embedding_model": emb_model,
+                            "embedding_dimensions": emb_dims,
                         }
                     )
                     paper_chunks += 1
@@ -155,38 +187,64 @@ class RAGService:
 
         if all_texts:
             embeddings = self.embedder.embed_documents(all_texts)
-            batch_size = 100
-            for start in range(0, len(all_texts), batch_size):
-                end = start + batch_size
-                collection.upsert(
-                    ids=all_ids[start:end],
-                    documents=all_texts[start:end],
-                    embeddings=embeddings[start:end],
-                    metadatas=all_metadatas[start:end],
-                )
+            actual_dims = len(embeddings[0]) if embeddings else emb_dims
+            for meta in all_metadatas:
+                meta["embedding_dimensions"] = actual_dims
+            emb_dims = actual_dims
+            self.vector_store.upsert_chunks(
+                user_id=user_id,
+                project_id=project_id,
+                ids=all_ids,
+                texts=all_texts,
+                embeddings=embeddings,
+                metadatas=all_metadatas,
+            )
 
         return {
             "project_id": project_id,
+            "vector_backend": self.backend,
+            "embedding_model": emb_model,
+            "embedding_dimensions": emb_dims,
             "indexed_papers": indexed_papers,
             "total_chunks": len(all_texts),
             "chunk_size": c_size,
             "chunk_overlap": c_overlap,
             "skipped_papers": skipped_papers,
+            "reindexed_due_to_model_change": reindexed_due_to_model_change,
+            "indexed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    def delete_paper_chunks(self, project_id: str, paper_id: str) -> None:
-        try:
-            collection = self._get_or_create_collection(project_id)
-            collection.delete(where={"paper_id": paper_id})
-        except Exception as exc:
-            logger.warning("Failed deleting chunks for paper %s: %s", paper_id, exc)
+    def delete_paper_chunks(
+        self, project_id: str, paper_id: str, user_id: Optional[str] = None
+    ) -> None:
+        self.vector_store.delete_paper_chunks(
+            project_id=project_id, paper_id=paper_id, user_id=user_id
+        )
 
-    def delete_project_index(self, project_id: str) -> None:
-        try:
-            client = self._get_client()
-            client.delete_collection(name=self._collection_name(project_id))
-        except Exception:
-            pass
+    def delete_project_index(self, project_id: str, user_id: Optional[str] = None) -> None:
+        self.vector_store.delete_project_index(project_id=project_id, user_id=user_id)
+
+    def check_reindex_needed(
+        self,
+        *,
+        user_id: str,
+        project_id: str,
+        previous_index_meta: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        emb_info = self._current_embedding_identity()
+        prev_model = (previous_index_meta or {}).get("embedding_model")
+        prev_dims = (previous_index_meta or {}).get("embedding_dimensions")
+        if not prev_model:
+            existing_info = self.vector_store.get_project_embedding_info(
+                user_id=user_id, project_id=project_id
+            )
+            if not existing_info:
+                return False
+            prev_model, prev_dims = existing_info
+        return bool(
+            prev_model != emb_info["model"]
+            or (prev_dims and int(prev_dims) != emb_info["dimensions"])
+        )
 
     def retrieve(
         self,
@@ -197,46 +255,17 @@ class RAGService:
         paper_id: Optional[str] = None,
         top_k: int = 6,
     ) -> List[Dict[str, Any]]:
-        collection = self._get_or_create_collection(project_id)
-        count = collection.count()
-        if count == 0:
-            return []
-
-        conditions: List[Dict[str, Any]] = [
-            {"user_id": user_id},
-            {"project_id": project_id},
-        ]
-        if paper_id:
-            conditions.append({"paper_id": paper_id})
-        where_filter: Dict[str, Any] = {"$and": conditions}
-
         query_embedding = self.embedder.embed_query(question)
-        n_results = min(top_k, count)
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=n_results,
-            where=where_filter,
-            include=["documents", "metadatas", "distances"],
+        emb_info = self._current_embedding_identity()
+        emb_model = emb_info["model"] if self.backend == "pgvector" else None
+        return self.vector_store.query_chunks(
+            user_id=user_id,
+            project_id=project_id,
+            query_embedding=query_embedding,
+            paper_id=paper_id,
+            top_k=top_k,
+            embedding_model=emb_model,
         )
-
-        docs = (results.get("documents") or [[]])[0]
-        metas = (results.get("metadatas") or [[]])[0]
-        dists = (results.get("distances") or [[]])[0]
-
-        retrieved: List[Dict[str, Any]] = []
-        for doc, meta, dist in zip(docs, metas, dists):
-            score = round(max(0.0, 1.0 - float(dist)), 4) if dist is not None else None
-            retrieved.append(
-                {
-                    "text": doc,
-                    "paper_id": meta.get("paper_id"),
-                    "paper_title": meta.get("paper_title"),
-                    "page_number": meta.get("page_number"),
-                    "chunk_index": meta.get("chunk_index"),
-                    "score": score,
-                }
-            )
-        return retrieved
 
     def answer_question(
         self,
@@ -260,7 +289,8 @@ class RAGService:
         if not chunks:
             return {
                 "answer": (
-                    "No indexed research paper passages were found for this project yet. "
+                    "No indexed research paper passages were found for this project yet "
+                    "(or the embedding model changed and requires re-indexing). "
                     "Please upload PDFs (or add papers with abstracts) and click 'Index Papers for RAG' first."
                 ),
                 "sources": [],
@@ -273,7 +303,9 @@ class RAGService:
                 f"[Source {idx}] Paper: {ch['paper_title']} | Page: {ch['page_number']} | Chunk: {ch['chunk_index']}\n"
                 f"{ch['text']}"
             )
-        wrapped_context = ai_service.wrap_untrusted("retrieved_chunks", "\n\n---\n\n".join(context_blocks), max_chars=28000)
+        wrapped_context = ai_service.wrap_untrusted(
+            "retrieved_chunks", "\n\n---\n\n".join(context_blocks), max_chars=28000
+        )
 
         recent_turns = []
         for msg in chat_history[-6:]:

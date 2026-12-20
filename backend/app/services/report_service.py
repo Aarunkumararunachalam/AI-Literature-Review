@@ -3,15 +3,6 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from xml.sax.saxutils import escape
 
-from docx import Document as DocxDocument
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.shared import Inches, Pt, RGBColor
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import LETTER
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import inch
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-
 from app.services.citation_service import citation_service
 
 
@@ -208,6 +199,12 @@ class ReportGenerationService:
         }
 
     def generate_pdf_bytes(self, payload: Dict[str, Any]) -> bytes:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import LETTER
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import inch
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(
             buffer,
@@ -323,6 +320,10 @@ class ReportGenerationService:
         return buffer.getvalue()
 
     def generate_docx_bytes(self, payload: Dict[str, Any]) -> bytes:
+        from docx import Document as DocxDocument
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.shared import Inches, Pt, RGBColor
+
         doc = DocxDocument()
 
         app_p = doc.add_paragraph()

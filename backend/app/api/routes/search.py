@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -8,10 +9,11 @@ from pymongo.database import Database
 from app.api.deps import get_current_user, get_owned_project, log_activity, serialize_doc
 from app.core.config import settings
 from app.core.database import get_database
+from app.core.limits import StorageQuotaError, check_storage_quota, document_concurrency_guard
 from app.models.schemas import AddSearchedPaperRequest
 from app.services.pdf_service import PDFValidationError, pdf_service
 from app.services.search_service import academic_search_service, normalize_doi, normalize_title
-from app.services.storage_service import storage_service
+from app.services.storage_service import StorageError, storage_service
 
 router = APIRouter(prefix="/api/search", tags=["Academic Search"])
 
@@ -77,19 +79,26 @@ async def add_searched_paper_to_project(
     abstract = (payload.abstract or "").strip()
     keywords: List[str] = []
 
+    file_size_bytes = 0
+    extracted_text_size_bytes = 0
     if payload.fetch_pdf and payload.pdf_url:
         try:
             pdf_bytes = await pdf_service.fetch_open_access_pdf(payload.pdf_url)
-            extracted = pdf_service.extract_from_bytes(pdf_bytes, f"{paper_id}.pdf")
+            with document_concurrency_guard.acquire():
+                extracted = pdf_service.extract_from_bytes(pdf_bytes, f"{paper_id}.pdf")
+            extracted_size = len(json.dumps(extracted, ensure_ascii=False).encode("utf-8"))
+            check_storage_quota(db, len(pdf_bytes) + extracted_size)
             storage_key = storage_service.save_pdf(user_id, pid, paper_id, f"{payload.title[:60]}.pdf", pdf_bytes)
-            storage_service.save_extracted_text(paper_id, extracted)
+            storage_service.save_extracted_text(paper_id, extracted, user_id=user_id, project_id=pid)
+            file_size_bytes = len(pdf_bytes)
+            extracted_text_size_bytes = extracted_size
             page_count = extracted["page_count"]
             extracted_status = extracted["extracted_text_status"]
             status_message = extracted["status_message"]
             if not abstract and extracted.get("abstract"):
                 abstract = extracted["abstract"]
             keywords = extracted.get("keywords") or []
-        except (PDFValidationError, Exception) as exc:
+        except (PDFValidationError, StorageQuotaError, StorageError, Exception) as exc:
             status_message = f"Added metadata/abstract; open-access PDF could not be fetched automatically ({exc})."
 
     paper_doc = {
@@ -112,6 +121,8 @@ async def add_searched_paper_to_project(
         "keywords": keywords,
         "storage_key": storage_key,
         "pdf_path": storage_key,
+        "file_size_bytes": file_size_bytes,
+        "extracted_text_size_bytes": extracted_text_size_bytes,
         "page_count": page_count,
         "extracted_text_status": extracted_status,
         "status_message": status_message,

@@ -1,43 +1,96 @@
+# ScholarForge AI — Render Free Web Service Blueprint (Zero-Cost Deployment)
+# No persistent disk, no credit card required on Free tier.
+# Configure secret env vars (sync: false) manually in the Render Dashboard.
 services:
   - type: web
-    name: ai-literature-review-backend
+    name: scholarforge-ai-backend
     runtime: python
+    plan: free
     rootDir: backend
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install --no-cache-dir -r requirements-prod.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
+    autoDeploy: true
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
       - key: ENVIRONMENT
         value: production
-      - key: AI_PROVIDER
-        value: gemini
-      - key: DATABASE_NAME
-        value: ai_literature_review
       - key: ALLOW_LOCAL_DB_FALLBACK
         value: "false"
-      - key: MAX_UPLOAD_SIZE_MB
-        value: "20"
-      - key: MAX_PAPERS_PER_PROJECT
-        value: "10"
-      - key: EMBEDDING_MODEL
-        value: sentence-transformers/all-MiniLM-L6-v2
+      - key: DATABASE_NAME
+        value: ai_literature_review
       - key: MONGODB_URI
         sync: false
       - key: JWT_SECRET
         generateValue: true
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: JWT_EXPIRE_MINUTES
+        value: "1440"
+      - key: AI_PROVIDER
+        value: gemini
       - key: GEMINI_API_KEY
         sync: false
-      - key: OPENAI_API_KEY
-        sync: false
-      - key: FRONTEND_URL
-        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: GEMINI_FALLBACK_MODELS
+        value: gemini-3.5-flash-lite,gemini-3.7-flash,gemini-4-hydrogen
+      - key: GEMINI_MAX_MODEL_ATTEMPTS
+        value: "4"
+      - key: GEMINI_THINKING_LEVEL
+        value: low
+      - key: GEMINI_USE_INTERACTIONS
+        value: "true"
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-001
+      - key: GEMINI_EMBEDDING_DIMENSIONS
+        value: "768"
+      - key: GEMINI_EMBEDDING_BATCH_SIZE
+        value: "64"
+      - key: GEMINI_EMBEDDING_CACHE_MAX
+        value: "512"
+      - key: RAG_VECTOR_BACKEND
+        value: pgvector
       - key: STORAGE_BACKEND
-        value: s3
-      - key: S3_BUCKET_NAME
+        value: supabase
+      - key: SUPABASE_URL
         sync: false
-      - key: S3_ENDPOINT_URL
+      - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
-      - key: S3_ACCESS_KEY_ID
+      - key: SUPABASE_DB_URL
         sync: false
-      - key: S3_SECRET_ACCESS_KEY
+      - key: SUPABASE_STORAGE_BUCKET
+        value: scholarforge-files
+      - key: SUPABASE_STORAGE_QUOTA_MB
+        value: "950"
+      - key: SUPABASE_SIGNED_URL_EXPIRE_SECONDS
+        value: "300"
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: MAX_UPLOAD_SIZE_MB
+        value: "20"
+      - key: MAX_UPLOAD_FILES_PER_REQUEST
+        value: "5"
+      - key: MAX_PDF_PAGES
+        value: "80"
+      - key: MAX_PAPERS_PER_PROJECT
+        value: "10"
+      - key: MAX_CONCURRENT_DOCUMENT_OPS
+        value: "1"
+      - key: AI_RATE_LIMIT_PER_MINUTE
+        value: "15"
+      - key: AI_RATE_LIMIT_PER_DAY
+        value: "120"
+      - key: RAG_CHUNK_SIZE
+        value: "1000"
+      - key: RAG_CHUNK_OVERLAP
+        value: "150"
+      - key: RAG_TOP_K
+        value: "6"
+      - key: ENABLE_OCR_FALLBACK
+        value: "false"
+      - key: SEMANTIC_SCHOLAR_API_KEY
+        sync: false
+      - key: CROSSREF_MAILTO
         sync: false

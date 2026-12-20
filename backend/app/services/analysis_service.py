@@ -114,7 +114,11 @@ class AnalysisService:
     @staticmethod
     def _paper_context_text(paper: Dict[str, Any], max_chars: int = 18000) -> str:
         paper_id = str(paper["_id"])
-        extracted = storage_service.load_extracted_text(paper_id)
+        extracted = storage_service.load_extracted_text(
+            paper_id,
+            user_id=str(paper.get("user_id") or "") or None,
+            project_id=str(paper.get("project_id") or "") or None,
+        )
         if extracted and (extracted.get("full_text") or "").strip():
             body = extracted["full_text"]
         elif (paper.get("abstract") or "").strip():

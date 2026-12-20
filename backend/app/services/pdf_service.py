@@ -1,8 +1,9 @@
+from __future__ import annotations
+
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-import fitz  # PyMuPDF
 import httpx
 
 from app.core.config import settings
@@ -16,7 +17,7 @@ class PDFValidationError(ValueError):
 
 
 class PDFExtractionService:
-    """Validates PDF files and extracts page-level text and bibliographic cues via PyMuPDF."""
+    """Validates PDF files and extracts page-level text and bibliographic cues via lazy-loaded PyMuPDF."""
 
     @staticmethod
     def validate_pdf_bytes(content: bytes, filename: str) -> None:
@@ -26,12 +27,14 @@ class PDFExtractionService:
             raise PDFValidationError(f"'{filename}' is empty (0 bytes).")
         if len(content) > settings.max_upload_bytes:
             raise PDFValidationError(
-                f"'{filename}' exceeds the maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB."
+                f"'{filename}' exceeds the maximum allowed size of {settings.effective_max_upload_mb} MB."
             )
         if not content[:1024].lstrip().startswith(b"%PDF"):
             raise PDFValidationError(f"'{filename}' does not have a valid PDF file header.")
 
     def extract_from_bytes(self, content: bytes, filename: str) -> Dict[str, Any]:
+        import fitz  # PyMuPDF (lazy-loaded to reduce idle RAM on Render Free)
+
         self.validate_pdf_bytes(content, filename)
 
         try:
@@ -48,6 +51,10 @@ class PDFExtractionService:
             page_count = len(doc)
             if page_count == 0:
                 raise PDFValidationError(f"'{filename}' contains zero pages.")
+            if page_count > settings.MAX_PDF_PAGES:
+                raise PDFValidationError(
+                    f"'{filename}' has {page_count} pages, exceeding the limit of {settings.MAX_PDF_PAGES} pages."
+                )
 
             pages: List[Dict[str, Any]] = []
             full_text_parts: List[str] = []
@@ -198,7 +205,7 @@ class PDFExtractionService:
             content = resp.content
             if len(content) > settings.max_upload_bytes:
                 raise PDFValidationError(
-                    f"Remote PDF exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB."
+                    f"Remote PDF exceeds maximum allowed size of {settings.effective_max_upload_mb} MB."
                 )
             if not content[:1024].lstrip().startswith(b"%PDF"):
                 raise PDFValidationError("Remote URL did not return a valid PDF document (paywall or HTML page).")
