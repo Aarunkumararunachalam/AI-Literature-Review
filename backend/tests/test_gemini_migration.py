@@ -22,7 +22,7 @@ def _configure_four_models(monkeypatch):
     monkeypatch.setattr(
         settings,
         "GEMINI_FALLBACK_MODELS",
-        "gemini-3.5-flash-lite,gemini-3.7-flash,gemini-4-hydrogen",
+        "gemini-3.5-flash-lite,gemini-4-hydrogen",
     )
     monkeypatch.setattr(settings, "GEMINI_MAX_MODEL_ATTEMPTS", 4)
     monkeypatch.setattr(settings, "GEMINI_USE_INTERACTIONS", False)
@@ -115,7 +115,6 @@ def test_4_all_model_specific_quotas_exhausted(monkeypatch):
     assert calls == [
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
-        "gemini-3.7-flash",
         "gemini-4-hydrogen",
     ]
 

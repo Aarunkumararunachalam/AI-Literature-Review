@@ -257,11 +257,40 @@ python scripts/check_supabase_storage.py
 
 ---
 
+## 5B. Gemini Free-Tier Quota & Model Failover Stabilization
+
+### Root Cause of Misleading HTTP `429` Showing `"HTTP 503"`
+In `backend/app/services/ai_service.py`, `_call_gemini()` set `saw_quota = True` when earlier models (`gemini-3.8-flash` / `gemini-4-hydrogen`) returned `429 quota_rpd`, then fell back to remaining candidates which returned `503 UNAVAILABLE`. At the end, because `saw_quota` was `True`, it raised `AIQuotaError` (mapped to HTTP `429`) with the misleading message:
+`"All available Gemini model candidates hit quota/rate limits. Last error: Gemini model is temporarily overloaded or unavailable (HTTP 503)."`
+
+### Model Catalog & Probe Findings (`models.list()` + minimal generation probes)
+| Model ID | In `models.list()` (`generateContent`) | Live Probe Result | Active Default Status |
+|---|---|---|---|
+| `gemini-3.5-flash-lite` | Yes (1M in / 65K out) | **VERIFIED (`200 OK`)** locally & live on Render | **Primary** (`GEMINI_MODEL`) |
+| `gemini-helium` | Yes (1M in / 65K out) | Transient **HTTP `503 UNAVAILABLE`** (`sdk_generate_content` & `rest_interactions`) | Excluded pending `200 OK` probe |
+| `gemini-3.1-flash-lite` | Yes (1M in / 65K out) | Transient **HTTP `503 UNAVAILABLE`** (`sdk_generate_content` & `rest_interactions`) | Excluded pending `200 OK` probe |
+| `gemini-3.8-flash` | Yes (1M in / 65K out) | Live **`429 quota_rpd`** (23/20 peak RPD in AI Studio) | Fallback 1 (cooled down when exhausted) |
+| `gemini-4-hydrogen` | Yes (1M in / 65K out) | Not re-probed (22/20 peak RPD in AI Studio) | Fallback 2 (cooled down when exhausted) |
+| `gemini-3.7-flash` | Yes | Removed from active candidates | Filtered via `PAUSED_GEMINI_MODELS` |
+| `gemini-embedding-001` | Yes (`embedContent`) | Preserved at 768 dims | Embedding only (never text fallback) |
+
+> **Manual Render Dashboard Action:** Update `GEMINI_MODEL=gemini-3.5-flash-lite` and `GEMINI_FALLBACK_MODELS=gemini-3.8-flash,gemini-4-hydrogen` in Render Dashboard → Environment if manually overridden. Also confirm in Render Dashboard which Google AI Studio project owns the deployed `GEMINI_API_KEY` (agent has no access to Render private logs or secret values).
+
+### Fixes Applied
+- **Accurate HTTP status mapping (`ai_service.py`, `analysis.py`, `rag.py`):** Added `AIUnavailableError` → HTTP **`503`**; preserved `AIQuotaError` → HTTP **`429`**, `AIConfigurationError` → HTTP **`503`**, and `AIProviderError` → HTTP **`502`**. Mixed `429 + 503` and all-`503` failures now return HTTP **`503`** instead of a misleading `429`.
+- **Richer safe error classification & telemetry:** `classify_gemini_error()` now extracts `google_status` (`RESOURCE_EXHAUSTED`, `UNAVAILABLE`, `INVALID_ARGUMENT`, etc.), `retry_delay`, and HTTP status across all failure branches; `ModelCooldownManager` records `last_http_status`, `last_google_status`, `last_retry_delay_seconds`, and `status_label` (`Verified Available`, `Unverified (Pending Call)`, `Quota Exhausted (RPD/RPM/TPM)`, `Temporarily Overloaded (503)`).
+- **Concurrency & token bounds:** Added per-model semaphore (`GEMINI_MAX_CONCURRENCY_PER_MODEL=2`), bounded exponential backoff for `503`/`timeout`, `GEMINI_MAX_OUTPUT_TOKENS=6144`, and `thinking_level=low` where supported.
+- **Embedding TPM/RPM protection (`embedding_service.py`, `rag_service.py`):** Preserved `gemini-embedding-001` (768 dims); added TPM-aware character batch cap (`GEMINI_EMBEDDING_MAX_CHARS_PER_BATCH=24000`), `GEMINI_EMBEDDING_BATCH_SIZE=32`, inter-batch pacing (`0.25s`), embedding API concurrency semaphore (`1`), duplicate chunk prevention across papers in an indexing pass, and partial indexing failure reporting (`failed_papers`, `partial_failure`).
+- **Settings UI (`frontend/src/pages/SettingsPage.jsx`):** Clearly distinguishes `Verified Available` vs `Unverified (Pending Call)` vs `Quota Exhausted` vs `Temporarily Overloaded (503)` with last error category and HTTP status.
+
+---
+
 ## 6. Honest Verification Matrix
 
 | Check | Status | Method / Notes |
 |---|---|---|
-| Local backend test suite (`pytest`, excluding Playwright & live Gemini tests) | **Passed (37/37)** | Previous 29/29 + 8 new regression tests in `backend/tests/test_gemini_response_format.py` covering `v1beta` pinning with `GOOGLE_GENAI_API_VERSION=v1`, Interactions payload compliance, SDK fallback isolation, `request_config_error` no-fallback/no-redaction-leak, truncated/malformed JSON, and all 6 AI features |
+| Local backend test suite (`pytest`, excluding Playwright & live Gemini tests) | **Passed (46/46)** | Previous 37/37 + 9 new tests in `backend/tests/test_gemini_quota_stabilization.py` |
+| Frontend production build (`npm run build`) | **Passed** | `vite build` exit 0 (`2,074` modules) |
 | Minimal local real Gemini structured-output smoke test | **Passed (2/2)** | `gemini-3.5-flash-lite`: `rest_interactions` (`{'ok': True, 'label': 'interactions_ok'}`) and `sdk_generate_content` on `v1beta` (`{'ok': True, 'label': 'sdk_v1beta_ok'}`). A separate `ResearchGapsResult` REST probe returned transient HTTP `503` (not `400`) |
 | `backend/app/services/rag_service.py` restoration & syntax | **Passed** | Passed `py_compile` and tests |
 | Production lazy-import check (no `torch`, `sentence_transformers`, `chromadb`, `mongomock`, `fitz`, `reportlab`, `docx` at startup) | **Passed** | Verified via isolated subprocess in `test_cloud_adapters.py` |

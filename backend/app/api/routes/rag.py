@@ -9,7 +9,13 @@ from app.api.deps import get_current_user, get_owned_project, log_activity, pars
 from app.core.database import get_database
 from app.core.limits import document_concurrency_guard, enforce_ai_rate_limit
 from app.models.schemas import RagChatRequest, RagIndexRequest
-from app.services.ai_service import AIConfigurationError, AIProviderError, AIQuotaError, ai_service
+from app.services.ai_service import (
+    AIConfigurationError,
+    AIProviderError,
+    AIQuotaError,
+    AIUnavailableError,
+    ai_service,
+)
 from app.services.rag_service import rag_service
 from app.services.storage_service import StorageError
 from app.services.vector_store import VectorStoreError
@@ -49,7 +55,7 @@ def index_project_documents(
                 chunk_overlap=chunk_overlap,
                 previous_index_meta=project.get("rag_index_meta"),
             )
-    except AIConfigurationError as exc:
+    except (AIConfigurationError, AIUnavailableError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except AIQuotaError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
@@ -137,7 +143,7 @@ def rag_chat(
             top_k=payload.top_k,
             preferred_provider=preferred_provider,
         )
-    except AIConfigurationError as exc:
+    except (AIConfigurationError, AIUnavailableError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except AIQuotaError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))

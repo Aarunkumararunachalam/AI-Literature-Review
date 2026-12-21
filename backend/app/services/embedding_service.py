@@ -14,6 +14,7 @@ from app.services.ai_service import (
     AIConfigurationError,
     AIProviderError,
     AIQuotaError,
+    AIUnavailableError,
     _extract_status_code,
     classify_gemini_error,
     redact_secrets,
@@ -117,6 +118,9 @@ class GeminiEmbeddingProvider:
         model_name: Optional[str] = None,
         dimensions: Optional[int] = None,
         batch_size: Optional[int] = None,
+        max_chars_per_batch: Optional[int] = None,
+        batch_pacing_seconds: Optional[float] = None,
+        max_concurrency: Optional[int] = None,
         cache_max: Optional[int] = None,
         max_retries: int = 3,
     ) -> None:
@@ -124,7 +128,33 @@ class GeminiEmbeddingProvider:
         if self.model_name.startswith("models/"):
             self.model_name = self.model_name[len("models/") :]
         self.dimensions = int(dimensions if dimensions is not None else (settings.GEMINI_EMBEDDING_DIMENSIONS or 768))
-        self.batch_size = max(1, min(100, int(batch_size if batch_size is not None else (settings.GEMINI_EMBEDDING_BATCH_SIZE or 64))))
+        self.batch_size = max(1, min(100, int(batch_size if batch_size is not None else (settings.GEMINI_EMBEDDING_BATCH_SIZE or 32))))
+        self.max_chars_per_batch = max(
+            50,
+            int(
+                max_chars_per_batch
+                if max_chars_per_batch is not None
+                else getattr(settings, "GEMINI_EMBEDDING_MAX_CHARS_PER_BATCH", 24000)
+            ),
+        )
+        self.batch_pacing_seconds = max(
+            0.0,
+            float(
+                batch_pacing_seconds
+                if batch_pacing_seconds is not None
+                else getattr(settings, "GEMINI_EMBEDDING_BATCH_PACING_SECONDS", 0.25)
+            ),
+        )
+        self._api_semaphore = threading.Semaphore(
+            max(
+                1,
+                int(
+                    max_concurrency
+                    if max_concurrency is not None
+                    else getattr(settings, "GEMINI_EMBEDDING_MAX_CONCURRENCY", 1)
+                ),
+            )
+        )
         self.max_retries = max(1, int(max_retries))
         self._cache = _BoundedEmbeddingCache(
             max_entries=int(cache_max if cache_max is not None else settings.GEMINI_EMBEDDING_CACHE_MAX)
@@ -191,8 +221,9 @@ class GeminiEmbeddingProvider:
 
         for attempt in range(self.max_retries):
             try:
-                return self._call_embed_api(texts, task_type)
-            except (AIConfigurationError, AIQuotaError):
+                with self._api_semaphore:
+                    return self._call_embed_api(texts, task_type)
+            except (AIConfigurationError, AIQuotaError, AIUnavailableError):
                 raise
             except Exception as exc:
                 last_exc = exc
@@ -250,15 +281,38 @@ class GeminiEmbeddingProvider:
                     raise AIQuotaError(
                         f"Gemini embedding rate limit reached for '{self.model_name}'. Please retry shortly."
                     ) from exc
+                if cat in ("temporary", "timeout"):
+                    raise AIUnavailableError(
+                        f"Gemini embedding service is temporarily overloaded or unavailable: {last_message}"
+                    ) from exc
                 raise AIProviderError(last_message) from exc
 
         raise AIProviderError(last_message) from last_exc
+
+    def _split_batches(self, texts: List[str]) -> List[List[str]]:
+        """Split embedding inputs respecting both max item count and TPM character budget."""
+        batches: List[List[str]] = []
+        current: List[str] = []
+        current_chars = 0
+        for text in texts:
+            t_len = len(text)
+            if current and (
+                len(current) >= self.batch_size
+                or (current_chars + t_len > self.max_chars_per_batch)
+            ):
+                batches.append(current)
+                current = []
+                current_chars = 0
+            current.append(text)
+            current_chars += t_len
+        if current:
+            batches.append(current)
+        return batches
 
     def _embed_with_cache(self, texts: List[str], task_type: str) -> List[List[float]]:
         if not texts:
             return []
         results: List[Optional[List[float]]] = [None] * len(texts)
-        missing_indices: List[int] = []
         missing_texts: List[str] = []
         unique_lookup: Dict[str, List[int]] = {}
         cache_hits = 0
@@ -273,12 +327,13 @@ class GeminiEmbeddingProvider:
                 unique_lookup[text].append(idx)
             else:
                 unique_lookup[text] = [idx]
-                missing_indices.append(idx)
                 missing_texts.append(text)
 
+        batches = self._split_batches(missing_texts)
         api_batches = 0
-        for start in range(0, len(missing_texts), self.batch_size):
-            batch = missing_texts[start : start + self.batch_size]
+        for batch_idx, batch in enumerate(batches):
+            if batch_idx > 0 and self.batch_pacing_seconds > 0:
+                time.sleep(self.batch_pacing_seconds)
             vectors = self._embed_batch_with_retry(batch, task_type)
             api_batches += 1
             for text, vec in zip(batch, vectors):

@@ -120,3 +120,19 @@
     - Verified `429 quota_rpd` fallback preserved: `gemini-3.8-flash` hit `quota_rpd`, entered cooldown, failed over automatically to `gemini-3.5-flash-lite`, and the second call skipped `gemini-3.8-flash` directly.
     - Temporary verification project deleted (`DELETE 200`).
   - **Frontend**: No frontend files modified; rebuild not required.
+
+---
+
+## 7. Gemini Free-Tier Quota & Failover Stabilization (2026-12-21)
+
+- **Issue Investigated**: Frontend reported HTTP `429` with `"All available Gemini model candidates hit quota/rate limits. Last error: Gemini model is temporarily overloaded or unavailable (HTTP 503)."`
+- **Root Cause**: `saw_quota` in `_call_gemini()` masked subsequent `503 UNAVAILABLE` failures as `AIQuotaError` (HTTP `429`), and neither `analysis.py` nor `rag.py` distinguished `AIUnavailableError` (HTTP `503`) from `AIProviderError` (HTTP `502`).
+- **Model Catalog & Minimal Live Probes** (no full suite run against live quota):
+  - `models.list()` confirmed `gemini-3.5-flash-lite`, `gemini-helium`, `gemini-3.1-flash-lite`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.7-flash`, and `gemini-embedding-001` exist in the linked local AI Studio catalog.
+  - `gemini-3.5-flash-lite`: **VERIFIED `200 OK`** (prior local smoke test + live Render test) → set as default `GEMINI_MODEL`.
+  - `gemini-helium` & `gemini-3.1-flash-lite`: returned transient **HTTP `503 UNAVAILABLE` (`service_unavailable`)** on both `sdk_generate_content` and `rest_interactions` → **not** marked verified and excluded from default active candidates pending a `200 OK` probe.
+  - `gemini-3.7-flash`: removed from defaults and filtered via `PAUSED_GEMINI_MODELS`.
+- **Verification Results**:
+  - **Backend pytest suite**: **46/46 passed** (including 9 new tests in `backend/tests/test_gemini_quota_stabilization.py`).
+  - **Frontend production build (`npm run build`)**: **Passed** (`2,074` modules).
+  - **Note on Render logs/key ownership**: Private Render log streams and which Google AI Studio project owns Render's `GEMINI_API_KEY` are not accessible from this environment; verify directly in Render Dashboard and update `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` env vars there if manually overridden.

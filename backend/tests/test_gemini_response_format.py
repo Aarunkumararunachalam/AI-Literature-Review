@@ -39,7 +39,7 @@ def _configure_models(monkeypatch, use_interactions: bool = True):
     monkeypatch.setattr(
         settings,
         "GEMINI_FALLBACK_MODELS",
-        "gemini-3.5-flash-lite,gemini-3.7-flash,gemini-4-hydrogen",
+        "gemini-3.5-flash-lite,gemini-4-hydrogen",
     )
     monkeypatch.setattr(settings, "GEMINI_MAX_MODEL_ATTEMPTS", 4)
     monkeypatch.setattr(settings, "GEMINI_USE_INTERACTIONS", use_interactions)
@@ -58,7 +58,7 @@ def test_1_structured_json_generate_content_config():
     )
     assert cfg.response_mime_type == "application/json"
     assert cfg.response_schema is ResearchGapsResult
-    assert cfg.max_output_tokens == 8192
+    assert cfg.max_output_tokens == settings.GEMINI_MAX_OUTPUT_TOKENS
 
     plain_cfg = svc._build_generate_content_config(
         types,

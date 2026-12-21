@@ -21,7 +21,11 @@ class AIConfigurationError(RuntimeError):
 
 
 class AIQuotaError(RuntimeError):
-    """Raised when quota/rate limits block generation (global or all models exhausted)."""
+    """Raised when quota/rate limits block generation (global or all models quota-exhausted)."""
+
+
+class AIUnavailableError(RuntimeError):
+    """Raised when Gemini model candidates are temporarily overloaded or unavailable (HTTP 503)."""
 
 
 class AIProviderError(RuntimeError):
@@ -36,6 +40,8 @@ PROMPT_INJECTION_GUARD = (
 )
 
 RETIRED_GEMINI_MODELS = {"gemini-2.0-flash", "gemini-2.0-flash-exp", "gemini-1.5-flash", "gemini-1.5-pro"}
+# Paused pending model-catalog / live verification; excluded even if still present in an old env var.
+PAUSED_GEMINI_MODELS = {"gemini-3.7-flash"}
 
 # Explicit API versions per Gemini endpoint family so SDK default changes (e.g. google-genai defaulting to v1)
 # or GOOGLE_GENAI_API_VERSION overrides can never break v1beta-only GenerateContent fields like response_mime_type.
@@ -46,11 +52,25 @@ GEMINI_INTERACTIONS_ENDPOINT = (
 )
 
 FRIENDLY_MODEL_NAMES = {
-    "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
+    "gemini-helium": "Gemini Helium",
+    "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-3.7-flash": "Gemini 3.7 Flash",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
 }
+
+
+def extract_google_status(raw_message: str) -> Optional[str]:
+    """Extract Google RPC/error status (e.g. RESOURCE_EXHAUSTED, UNAVAILABLE, INVALID_ARGUMENT) safely."""
+    msg = str(raw_message or "")
+    m = re.search(
+        r"\b(RESOURCE_EXHAUSTED|UNAVAILABLE|INVALID_ARGUMENT|NOT_FOUND|PERMISSION_DENIED|"
+        r"UNAUTHENTICATED|DEADLINE_EXCEEDED|INTERNAL|service_unavailable|rate_limit_exceeded)\b",
+        msg,
+        re.IGNORECASE,
+    )
+    return m.group(1).upper() if m else None
 
 
 def friendly_model_name(model_id: str) -> str:
@@ -104,6 +124,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
     msg = redact_secrets(raw_message)
     lower = msg.lower()
     retry_delay = parse_retry_delay_seconds(msg)
+    google_status = extract_google_status(msg)
 
     if (
         status_code == 401
@@ -116,6 +137,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "category": "auth",
             "quota_type": None,
             "retry_delay": None,
+            "google_status": google_status or "UNAUTHENTICATED",
             "message": "Gemini API authentication failed. Please verify your GEMINI_API_KEY in .env.",
         }
 
@@ -124,6 +146,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "category": "permission",
             "quota_type": None,
             "retry_delay": None,
+            "google_status": google_status or "PERMISSION_DENIED",
             "message": "Gemini API permission denied. Check API enablement and access settings in Google AI Studio.",
         }
 
@@ -148,6 +171,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
                 "category": "quota_global",
                 "quota_type": "GLOBAL",
                 "retry_delay": retry_delay,
+                "google_status": google_status or "RESOURCE_EXHAUSTED",
                 "message": "Gemini project-wide quota or spending limit reached (HTTP 429). Check Google AI Studio billing/plan limits.",
             }
 
@@ -158,6 +182,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
                 "category": "quota_rpd",
                 "quota_type": "RPD",
                 "retry_delay": retry_delay or 3600.0,
+                "google_status": google_status or "RESOURCE_EXHAUSTED",
                 "message": "Gemini model daily request quota (RPD) exhausted.",
             }
 
@@ -166,6 +191,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "category": "rate_limit_rpm",
             "quota_type": quota_type,
             "retry_delay": retry_delay or 30.0,
+            "google_status": google_status or "RESOURCE_EXHAUSTED",
             "message": f"Gemini model {quota_type} rate limit reached.",
         }
 
@@ -193,6 +219,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "category": "request_config_error",
             "quota_type": None,
             "retry_delay": None,
+            "google_status": google_status or "INVALID_ARGUMENT",
             "message": f"Gemini API version or request payload configuration mismatch ({msg[:180]}).",
         }
 
@@ -209,6 +236,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "category": "model_unavailable",
             "quota_type": None,
             "retry_delay": None,
+            "google_status": google_status or "NOT_FOUND",
             "message": "Configured Gemini model is unavailable or retired.",
         }
 
@@ -217,6 +245,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "category": "timeout",
             "quota_type": None,
             "retry_delay": 30.0,
+            "google_status": google_status or "DEADLINE_EXCEEDED",
             "message": "Gemini request timed out.",
         }
 
@@ -233,6 +262,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "category": "temporary",
             "quota_type": None,
             "retry_delay": 45.0,
+            "google_status": google_status or "UNAVAILABLE",
             "message": "Gemini model is temporarily overloaded or unavailable (HTTP 503).",
         }
 
@@ -241,6 +271,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "category": "bad_request",
             "quota_type": None,
             "retry_delay": None,
+            "google_status": google_status or "INVALID_ARGUMENT",
             "message": f"Gemini rejected the request payload ({msg[:160]}).",
         }
 
@@ -248,6 +279,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
         "category": "unknown",
         "quota_type": None,
         "retry_delay": None,
+        "google_status": google_status,
         "message": f"Gemini API request failed ({msg[:160]}).",
     }
 
@@ -281,6 +313,9 @@ class ModelCooldownManager:
                 "last_success_at": None,
                 "last_failure_at": None,
                 "last_failure_category": None,
+                "last_http_status": None,
+                "last_google_status": None,
+                "last_retry_delay_seconds": None,
                 "quota_exhaustion_type": None,
                 "cooldown_until": None,
                 "last_method": None,
@@ -300,6 +335,9 @@ class ModelCooldownManager:
             entry["permanently_unavailable"] = False
             entry["last_success_at"] = iso
             entry["last_failure_category"] = None
+            entry["last_http_status"] = None
+            entry["last_google_status"] = None
+            entry["last_retry_delay_seconds"] = None
             entry["quota_exhaustion_type"] = None
             entry["cooldown_until"] = None
             entry["last_method"] = method
@@ -310,6 +348,9 @@ class ModelCooldownManager:
         *,
         category: str,
         quota_type: Optional[str] = None,
+        http_status: Optional[int] = None,
+        google_status: Optional[str] = None,
+        retry_delay: Optional[float] = None,
         cooldown_seconds: Optional[float] = None,
         permanent: bool = False,
         now_ts: Optional[float] = None,
@@ -320,6 +361,9 @@ class ModelCooldownManager:
             entry = self._ensure_entry(model_id)
             entry["last_failure_at"] = iso
             entry["last_failure_category"] = category
+            entry["last_http_status"] = http_status
+            entry["last_google_status"] = google_status
+            entry["last_retry_delay_seconds"] = retry_delay
             entry["quota_exhaustion_type"] = quota_type
             if permanent:
                 entry["verified"] = False
@@ -359,17 +403,36 @@ class ModelCooldownManager:
                 in_cooldown = remaining > 0
                 available = (not entry["permanently_unavailable"]) and (not in_cooldown)
 
+                if entry["permanently_unavailable"]:
+                    status_label = "Unavailable / Retired"
+                elif in_cooldown and entry["quota_exhaustion_type"]:
+                    status_label = f"Quota Exhausted ({entry['quota_exhaustion_type']})"
+                elif in_cooldown and entry["last_failure_category"] == "temporary":
+                    status_label = "Temporarily Overloaded (503)"
+                elif in_cooldown and entry["last_failure_category"] == "timeout":
+                    status_label = "Timed Out (Cooldown)"
+                elif in_cooldown:
+                    status_label = "In Cooldown"
+                elif entry["verified"] is True:
+                    status_label = "Verified Available"
+                else:
+                    status_label = "Unverified (Pending Call)"
+
                 snapshot.append(
                     {
                         "model_id": entry["model_id"],
                         "friendly_name": entry["friendly_name"],
                         "available": available,
                         "verified": entry["verified"],
+                        "status_label": status_label,
                         "in_cooldown": in_cooldown,
                         "cooldown_seconds_remaining": remaining,
                         "last_success_at": entry["last_success_at"],
                         "last_failure_at": entry["last_failure_at"],
                         "last_failure_category": entry["last_failure_category"],
+                        "last_http_status": entry["last_http_status"],
+                        "last_google_status": entry["last_google_status"],
+                        "last_retry_delay_seconds": entry["last_retry_delay_seconds"],
                         "quota_exhaustion_type": entry["quota_exhaustion_type"],
                         "last_method": entry["last_method"],
                     }
@@ -385,6 +448,17 @@ class AIService:
         self.last_working_gemini_model: Optional[str] = None
         self.last_working_gemini_method: Optional[str] = None
         self._thread_local = threading.local()
+        self._sem_lock = threading.Lock()
+        self._model_semaphores: Dict[str, threading.Semaphore] = {}
+
+    def _get_model_semaphore(self, model_id: str) -> threading.Semaphore:
+        limit = max(1, int(getattr(settings, "GEMINI_MAX_CONCURRENCY_PER_MODEL", 2) or 2))
+        with self._sem_lock:
+            sem = self._model_semaphores.get(model_id)
+            if sem is None:
+                sem = threading.Semaphore(limit)
+                self._model_semaphores[model_id] = sem
+            return sem
 
     def resolve_provider(self, preferred_provider: Optional[str] = None) -> str:
         provider = (preferred_provider or settings.AI_PROVIDER or "gemini").lower().strip()
@@ -404,11 +478,11 @@ class AIService:
 
     def get_gemini_candidates(self) -> List[str]:
         candidates = settings.gemini_model_candidates
-        active = [m for m in candidates if m not in RETIRED_GEMINI_MODELS]
-        retired = [m for m in candidates if m in RETIRED_GEMINI_MODELS]
-        if retired and not active:
-            active = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-4-hydrogen"]
-        return active or candidates
+        excluded = RETIRED_GEMINI_MODELS | PAUSED_GEMINI_MODELS
+        active = [m for m in candidates if m not in excluded]
+        if not active:
+            active = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]
+        return active
 
     def get_last_call_meta(self) -> Optional[Dict[str, Any]]:
         return getattr(self._thread_local, "last_call_meta", None)
@@ -580,11 +654,21 @@ class AIService:
         json_mode: bool,
         response_schema: Optional[Type[BaseModel]] = None,
     ) -> Any:
+        max_out = max(512, min(8192, int(getattr(settings, "GEMINI_MAX_OUTPUT_TOKENS", 6144) or 6144)))
         config_kwargs: Dict[str, Any] = {
             "system_instruction": system_prompt,
             "temperature": temperature,
-            "max_output_tokens": 8192,
+            "max_output_tokens": max_out,
         }
+        thinking_cls = getattr(types_module, "ThinkingConfig", None)
+        thinking_fields = getattr(thinking_cls, "model_fields", {}) if thinking_cls else {}
+        if (
+            settings.GEMINI_THINKING_LEVEL
+            and "thinking_level" in thinking_fields
+        ):
+            config_kwargs["thinking_config"] = thinking_cls(
+                thinking_level=settings.GEMINI_THINKING_LEVEL.lower()
+            )
         if json_mode:
             config_kwargs["response_mime_type"] = "application/json"
             if response_schema is not None:
@@ -606,7 +690,9 @@ class AIService:
         Never includes GenerateContent-only fields such as response_mime_type or response_schema.
         """
         gen_cfg: Dict[str, Any] = {"temperature": temperature}
-        if settings.GEMINI_THINKING_LEVEL and ("gemini-4" in model or "gemini-3" in model):
+        if settings.GEMINI_THINKING_LEVEL and (
+            "gemini-4" in model or "gemini-3" in model or "helium" in model
+        ):
             gen_cfg["thinking_level"] = settings.GEMINI_THINKING_LEVEL.lower()
 
         payload: Dict[str, Any] = {
@@ -741,8 +827,25 @@ class AIService:
 
         if not eligible:
             snapshot = self.cooldown_manager.get_snapshot(candidates)
-            min_rem = min((s["cooldown_seconds_remaining"] for s in snapshot if s["in_cooldown"]), default=0)
+            cooled = [s for s in snapshot if s["in_cooldown"]]
+            min_rem = min((s["cooldown_seconds_remaining"] for s in cooled), default=0)
             if min_rem > 0:
+                all_temporary = all(
+                    s.get("last_failure_category") in ("temporary", "timeout") for s in cooled
+                )
+                any_temporary = any(
+                    s.get("last_failure_category") in ("temporary", "timeout") for s in cooled
+                )
+                if all_temporary:
+                    raise AIUnavailableError(
+                        f"All Gemini model candidates are temporarily overloaded or unavailable (HTTP 503). "
+                        f"Earliest recovery in ~{min_rem}s."
+                    )
+                if any_temporary:
+                    raise AIUnavailableError(
+                        f"Gemini models are temporarily unavailable (HTTP 503) while quota-limited models are in cooldown. "
+                        f"Earliest recovery in ~{min_rem}s."
+                    )
                 raise AIQuotaError(
                     f"All configured Gemini models are currently in quota/rate-limit cooldown. "
                     f"Earliest recovery in ~{min_rem}s."
@@ -750,160 +853,241 @@ class AIService:
             raise AIProviderError("No eligible Gemini models are available. Check Settings -> System Diagnostics.")
 
         last_error_msg = "Gemini API request failed."
-        saw_quota = False
+        last_category = "unknown"
+        quota_failures = 0
+        temporary_failures = 0
         feature = self._current_feature("structured_json" if json_mode else "text_generation")
 
         for model in eligible:
-            methods = (
-                ("interactions", "generate_content")
-                if settings.GEMINI_USE_INTERACTIONS
-                else ("generate_content",)
-            )
-            max_attempts_per_method = 1 if len(methods) > 1 else 2
-            skip_to_next_model = False
-
-            for method_idx, method in enumerate(methods):
-                used_method = (
-                    "rest_interactions" if method == "interactions" else "sdk_generate_content"
+            sem = self._get_model_semaphore(model)
+            acquired = sem.acquire(timeout=2.0)
+            if not acquired:
+                temporary_failures += 1
+                last_category = "temporary"
+                last_error_msg = f"Gemini model '{model}' reached local concurrency limit; trying next candidate."
+                logger.warning(
+                    "Gemini model concurrency limit saturated [feature=%s model=%s]; skipping to next candidate.",
+                    feature,
+                    model,
                 )
-                api_version = (
-                    GEMINI_INTERACTIONS_API_VERSION
-                    if method == "interactions"
-                    else GEMINI_GENERATE_CONTENT_API_VERSION
-                )
-                for attempt in range(max_attempts_per_method):
-                    try:
-                        if method == "interactions":
-                            text = self._call_gemini_interactions_rest(
-                                model=model,
-                                system_prompt=system_prompt,
-                                user_prompt=user_prompt,
-                                temperature=temperature,
-                                json_mode=json_mode,
-                                response_schema=response_schema,
-                            )
-                        else:
-                            text = self._call_gemini_sdk_generate(
-                                model=model,
-                                system_prompt=system_prompt,
-                                user_prompt=user_prompt,
-                                temperature=temperature,
-                                json_mode=json_mode,
-                                response_schema=response_schema,
-                            )
+                continue
 
-                        self.cooldown_manager.record_success(model, used_method)
-                        self.last_working_gemini_model = model
-                        self.last_working_gemini_method = used_method
-                        self._set_last_call_meta("gemini", model, used_method, api_version=api_version)
-                        if model != candidates[0]:
-                            logger.info(
-                                "Gemini automatic fallback succeeded [feature=%s model=%s method=%s api_version=%s].",
+            try:
+                methods = (
+                    ("interactions", "generate_content")
+                    if settings.GEMINI_USE_INTERACTIONS
+                    else ("generate_content",)
+                )
+                max_attempts_per_method = 1 if len(methods) > 1 else 2
+                skip_to_next_model = False
+
+                for method_idx, method in enumerate(methods):
+                    used_method = (
+                        "rest_interactions" if method == "interactions" else "sdk_generate_content"
+                    )
+                    api_version = (
+                        GEMINI_INTERACTIONS_API_VERSION
+                        if method == "interactions"
+                        else GEMINI_GENERATE_CONTENT_API_VERSION
+                    )
+                    for attempt in range(max_attempts_per_method):
+                        try:
+                            if method == "interactions":
+                                text = self._call_gemini_interactions_rest(
+                                    model=model,
+                                    system_prompt=system_prompt,
+                                    user_prompt=user_prompt,
+                                    temperature=temperature,
+                                    json_mode=json_mode,
+                                    response_schema=response_schema,
+                                )
+                            else:
+                                text = self._call_gemini_sdk_generate(
+                                    model=model,
+                                    system_prompt=system_prompt,
+                                    user_prompt=user_prompt,
+                                    temperature=temperature,
+                                    json_mode=json_mode,
+                                    response_schema=response_schema,
+                                )
+
+                            self.cooldown_manager.record_success(model, used_method)
+                            self.last_working_gemini_model = model
+                            self.last_working_gemini_method = used_method
+                            self._set_last_call_meta("gemini", model, used_method, api_version=api_version)
+                            if model != candidates[0]:
+                                logger.info(
+                                    "Gemini automatic fallback succeeded [feature=%s model=%s method=%s api_version=%s].",
+                                    feature,
+                                    model,
+                                    used_method,
+                                    api_version,
+                                )
+                            return text
+
+                        except (AIConfigurationError, AIQuotaError, AIUnavailableError):
+                            raise
+                        except Exception as exc:
+                            status_code = _extract_status_code(exc)
+                            info = classify_gemini_error(status_code, str(exc))
+                            cat = info["category"]
+                            friendly_msg = info["message"]
+                            retry_delay = info["retry_delay"]
+                            quota_type = info["quota_type"]
+                            google_status = info.get("google_status")
+
+                            logger.warning(
+                                "Gemini call failed [feature=%s model=%s method=%s api_version=%s "
+                                "http_status=%s google_status=%s attempt=%d category=%s quota_type=%s retry_delay=%s]: %s",
                                 feature,
                                 model,
                                 used_method,
                                 api_version,
+                                status_code,
+                                google_status,
+                                attempt + 1,
+                                cat,
+                                quota_type,
+                                retry_delay,
+                                redact_secrets(str(exc))[:260],
                             )
-                        return text
+                            last_error_msg = friendly_msg
+                            last_category = cat
 
-                    except (AIConfigurationError, AIQuotaError):
-                        raise
-                    except Exception as exc:
-                        status_code = _extract_status_code(exc)
-                        info = classify_gemini_error(status_code, str(exc))
-                        cat = info["category"]
-                        friendly_msg = info["message"]
-                        retry_delay = info["retry_delay"]
-                        quota_type = info["quota_type"]
+                            if cat == "auth":
+                                self.cooldown_manager.record_failure(
+                                    model,
+                                    category=cat,
+                                    http_status=status_code,
+                                    google_status=google_status,
+                                )
+                                raise AIConfigurationError(friendly_msg) from exc
 
-                        logger.warning(
-                            "Gemini call failed [feature=%s model=%s method=%s api_version=%s attempt=%d category=%s]: %s",
-                            feature,
-                            model,
-                            used_method,
-                            api_version,
-                            attempt + 1,
-                            cat,
-                            redact_secrets(str(exc))[:260],
-                        )
-                        last_error_msg = friendly_msg
+                            if cat == "permission":
+                                self.cooldown_manager.record_failure(
+                                    model,
+                                    category=cat,
+                                    http_status=status_code,
+                                    google_status=google_status,
+                                )
+                                raise AIProviderError(friendly_msg) from exc
 
-                        if cat == "auth":
-                            self.cooldown_manager.record_failure(model, category=cat)
-                            raise AIConfigurationError(friendly_msg) from exc
+                            if cat == "quota_global":
+                                self.cooldown_manager.record_failure(
+                                    model,
+                                    category=cat,
+                                    quota_type="GLOBAL",
+                                    http_status=status_code,
+                                    google_status=google_status,
+                                    retry_delay=retry_delay,
+                                )
+                                raise AIQuotaError(friendly_msg) from exc
 
-                        if cat == "permission":
-                            self.cooldown_manager.record_failure(model, category=cat)
-                            raise AIProviderError(friendly_msg) from exc
-
-                        if cat == "quota_global":
-                            self.cooldown_manager.record_failure(model, category=cat, quota_type="GLOBAL")
-                            raise AIQuotaError(friendly_msg) from exc
-
-                        if cat == "quota_rpd":
-                            saw_quota = True
-                            cd = max(300.0, min(float(retry_delay or 3600.0), 86400.0))
-                            self.cooldown_manager.record_failure(
-                                model, category=cat, quota_type="RPD", cooldown_seconds=cd
-                            )
-                            skip_to_next_model = True
-                            break
-
-                        if cat == "rate_limit_rpm":
-                            saw_quota = True
-                            delay = float(retry_delay or 30.0)
-                            if attempt == 0 and delay <= 3.0:
-                                time.sleep(delay)
-                                continue
-                            self.cooldown_manager.record_failure(
-                                model,
-                                category=cat,
-                                quota_type=quota_type or "RPM",
-                                cooldown_seconds=max(15.0, min(delay, 180.0)),
-                            )
-                            skip_to_next_model = True
-                            break
-
-                        if cat == "model_unavailable":
-                            self.cooldown_manager.record_failure(model, category=cat, permanent=True)
-                            skip_to_next_model = True
-                            break
-
-                        if cat in ("request_config_error", "bad_request"):
-                            # Request configuration / payload mismatches must NOT trigger model fallback
-                            # or penalize healthy models with cooldowns.
-                            raise AIProviderError(
-                                f"{friendly_msg} "
-                                f"[method={used_method}, api_version={api_version}, "
-                                f"feature={feature}, model={model}]"
-                            ) from exc
-
-                        if cat in ("temporary", "timeout"):
-                            if attempt + 1 < max_attempts_per_method:
-                                time.sleep(1.0)
-                                continue
-                            if method_idx == 0 and len(methods) > 1:
-                                time.sleep(0.5)
+                            if cat == "quota_rpd":
+                                quota_failures += 1
+                                cd = max(300.0, min(float(retry_delay or 3600.0), 86400.0))
+                                self.cooldown_manager.record_failure(
+                                    model,
+                                    category=cat,
+                                    quota_type="RPD",
+                                    http_status=status_code,
+                                    google_status=google_status,
+                                    retry_delay=retry_delay,
+                                    cooldown_seconds=cd,
+                                )
+                                skip_to_next_model = True
                                 break
-                            # After exhausting both methods (or retries on single method), cooldown briefly & failover
-                            self.cooldown_manager.record_failure(
-                                model, category=cat, cooldown_seconds=60.0
-                            )
-                            skip_to_next_model = True
+
+                            if cat == "rate_limit_rpm":
+                                quota_failures += 1
+                                delay = float(retry_delay or 30.0)
+                                if attempt == 0 and delay <= 3.0:
+                                    time.sleep(delay)
+                                    continue
+                                self.cooldown_manager.record_failure(
+                                    model,
+                                    category=cat,
+                                    quota_type=quota_type or "RPM",
+                                    http_status=status_code,
+                                    google_status=google_status,
+                                    retry_delay=retry_delay,
+                                    cooldown_seconds=max(15.0, min(delay, 180.0)),
+                                )
+                                skip_to_next_model = True
+                                break
+
+                            if cat == "model_unavailable":
+                                self.cooldown_manager.record_failure(
+                                    model,
+                                    category=cat,
+                                    http_status=status_code,
+                                    google_status=google_status,
+                                    permanent=True,
+                                )
+                                skip_to_next_model = True
+                                break
+
+                            if cat in ("request_config_error", "bad_request"):
+                                # Request configuration / payload mismatches must NOT trigger model fallback
+                                # or penalize healthy models with cooldowns.
+                                raise AIProviderError(
+                                    f"{friendly_msg} "
+                                    f"[method={used_method}, api_version={api_version}, "
+                                    f"feature={feature}, model={model}]"
+                                ) from exc
+
+                            if cat in ("temporary", "timeout"):
+                                if attempt + 1 < max_attempts_per_method:
+                                    backoff_s = min(1.0 * (2.0 ** attempt), 6.0)
+                                    time.sleep(backoff_s)
+                                    continue
+                                if method_idx == 0 and len(methods) > 1:
+                                    time.sleep(0.5)
+                                    break
+                                # After exhausting methods/retries, put affected model in temporary cooldown & failover
+                                temporary_failures += 1
+                                cd = max(45.0, min(float(retry_delay or 90.0), 180.0))
+                                self.cooldown_manager.record_failure(
+                                    model,
+                                    category=cat,
+                                    http_status=status_code,
+                                    google_status=google_status,
+                                    retry_delay=retry_delay,
+                                    cooldown_seconds=cd,
+                                )
+                                skip_to_next_model = True
+                                break
+
+                            # Unknown error: try fallback method once, else move to next model
+                            if method == methods[-1]:
+                                self.cooldown_manager.record_failure(
+                                    model,
+                                    category=cat,
+                                    http_status=status_code,
+                                    google_status=google_status,
+                                    cooldown_seconds=30.0,
+                                )
+                                skip_to_next_model = True
                             break
 
-                        # Unknown error: try fallback method once, else move to next model
-                        if method == methods[-1]:
-                            self.cooldown_manager.record_failure(model, category=cat, cooldown_seconds=30.0)
-                            skip_to_next_model = True
+                    if skip_to_next_model:
                         break
+            finally:
+                sem.release()
 
-                if skip_to_next_model:
-                    break
-
-        if saw_quota:
+        if temporary_failures > 0 and quota_failures == 0:
+            raise AIUnavailableError(
+                f"All available Gemini model candidates are temporarily overloaded or unavailable (HTTP 503). "
+                f"Last error: {last_error_msg}"
+            )
+        if temporary_failures > 0 and quota_failures > 0 and last_category in ("temporary", "timeout"):
+            raise AIUnavailableError(
+                "Quota-exhausted Gemini models were skipped, and the remaining available candidate(s) "
+                f"are temporarily overloaded or unavailable (HTTP 503). Last error: {last_error_msg}"
+            )
+        if quota_failures > 0:
             raise AIQuotaError(
-                f"All available Gemini model candidates hit quota/rate limits. Last error: {last_error_msg}"
+                f"All available Gemini model candidates hit quota/rate limits (HTTP 429). Last error: {last_error_msg}"
             )
         raise AIProviderError(last_error_msg)
 

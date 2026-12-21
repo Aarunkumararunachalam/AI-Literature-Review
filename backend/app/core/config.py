@@ -31,15 +31,23 @@ class Settings(BaseSettings):
     # AI Providers
     AI_PROVIDER: str = "gemini"
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-3.8-flash"
-    GEMINI_FALLBACK_MODELS: str = "gemini-3.5-flash-lite,gemini-3.7-flash,gemini-4-hydrogen"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    # Active fallback list contains only verified candidates (gemini-3.7-flash removed;
+    # gemini-helium and gemini-3.1-flash-lite exist in models.list() but remain excluded
+    # pending a successful generation probe).
+    GEMINI_FALLBACK_MODELS: str = "gemini-3.8-flash,gemini-4-hydrogen"
     GEMINI_MAX_MODEL_ATTEMPTS: int = 4
+    GEMINI_MAX_CONCURRENCY_PER_MODEL: int = 2
+    GEMINI_MAX_OUTPUT_TOKENS: int = 6144
     GEMINI_THINKING_LEVEL: str = "low"
     GEMINI_TIMEOUT_SECONDS: int = 35
     GEMINI_USE_INTERACTIONS: bool = True
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_EMBEDDING_DIMENSIONS: int = 768
-    GEMINI_EMBEDDING_BATCH_SIZE: int = 64
+    GEMINI_EMBEDDING_BATCH_SIZE: int = 32
+    GEMINI_EMBEDDING_MAX_CHARS_PER_BATCH: int = 24000
+    GEMINI_EMBEDDING_BATCH_PACING_SECONDS: float = 0.25
+    GEMINI_EMBEDDING_MAX_CONCURRENCY: int = 1
     GEMINI_EMBEDDING_CACHE_MAX: int = 512
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4o-mini"
@@ -127,7 +135,7 @@ class Settings(BaseSettings):
             if clean and clean not in candidates:
                 candidates.append(clean)
         max_attempts = max(1, int(self.GEMINI_MAX_MODEL_ATTEMPTS or 4))
-        return (candidates or ["gemini-3.8-flash"])[:max_attempts]
+        return (candidates or ["gemini-3.5-flash-lite"])[:max_attempts]
 
     @property
     def effective_max_upload_mb(self) -> int:

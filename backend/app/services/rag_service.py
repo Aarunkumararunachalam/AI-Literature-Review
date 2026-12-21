@@ -123,6 +123,10 @@ class RAGService:
         all_metadatas: List[Dict[str, Any]] = []
         indexed_papers = 0
         skipped_papers: List[Dict[str, str]] = []
+        failed_papers: List[Dict[str, str]] = []
+        duplicate_chunks_skipped = 0
+        seen_chunk_hashes = set()
+        first_error: Optional[Exception] = None
 
         for paper in papers:
             paper_id = str(paper["_id"])
@@ -154,6 +158,9 @@ class RAGService:
                 )
                 continue
 
+            paper_ids_list: List[str] = []
+            paper_texts: List[str] = []
+            paper_metadatas: List[Dict[str, Any]] = []
             paper_chunks = 0
             for page in pages:
                 page_num = int(page.get("page_number") or 1)
@@ -165,10 +172,15 @@ class RAGService:
                     clean_chunk = chunk_text.strip()
                     if len(clean_chunk) < 20:
                         continue
+                    norm_chunk = " ".join(clean_chunk.lower().split())
+                    if norm_chunk in seen_chunk_hashes:
+                        duplicate_chunks_skipped += 1
+                        continue
+                    seen_chunk_hashes.add(norm_chunk)
                     chunk_id = f"{paper_id}_p{page_num}_c{paper_chunks}"
-                    all_ids.append(chunk_id)
-                    all_texts.append(clean_chunk)
-                    all_metadatas.append(
+                    paper_ids_list.append(chunk_id)
+                    paper_texts.append(clean_chunk)
+                    paper_metadatas.append(
                         {
                             "user_id": user_id,
                             "project_id": project_id,
@@ -182,23 +194,53 @@ class RAGService:
                     )
                     paper_chunks += 1
 
-            if paper_chunks > 0:
-                indexed_papers += 1
+            if not paper_texts:
+                skipped_papers.append(
+                    {
+                        "paper_id": paper_id,
+                        "title": paper_title,
+                        "reason": "no_unique_chunks",
+                    }
+                )
+                continue
 
-        if all_texts:
-            embeddings = self.embedder.embed_documents(all_texts)
-            actual_dims = len(embeddings[0]) if embeddings else emb_dims
-            for meta in all_metadatas:
-                meta["embedding_dimensions"] = actual_dims
-            emb_dims = actual_dims
-            self.vector_store.upsert_chunks(
-                user_id=user_id,
-                project_id=project_id,
-                ids=all_ids,
-                texts=all_texts,
-                embeddings=embeddings,
-                metadatas=all_metadatas,
-            )
+            try:
+                embeddings = self.embedder.embed_documents(paper_texts)
+                actual_dims = len(embeddings[0]) if embeddings else emb_dims
+                for meta in paper_metadatas:
+                    meta["embedding_dimensions"] = actual_dims
+                emb_dims = actual_dims
+                self.vector_store.upsert_chunks(
+                    user_id=user_id,
+                    project_id=project_id,
+                    ids=paper_ids_list,
+                    texts=paper_texts,
+                    embeddings=embeddings,
+                    metadatas=paper_metadatas,
+                )
+                all_ids.extend(paper_ids_list)
+                all_texts.extend(paper_texts)
+                all_metadatas.extend(paper_metadatas)
+                indexed_papers += 1
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                logger.warning(
+                    "RAG indexing failed for paper [project=%s paper=%s]: %s",
+                    project_id,
+                    paper_id,
+                    str(exc)[:240],
+                )
+                failed_papers.append(
+                    {
+                        "paper_id": paper_id,
+                        "title": paper_title,
+                        "error": str(exc)[:240],
+                    }
+                )
+
+        if indexed_papers == 0 and failed_papers and first_error is not None:
+            raise first_error
 
         return {
             "project_id": project_id,
@@ -207,9 +249,12 @@ class RAGService:
             "embedding_dimensions": emb_dims,
             "indexed_papers": indexed_papers,
             "total_chunks": len(all_texts),
+            "duplicate_chunks_skipped": duplicate_chunks_skipped,
             "chunk_size": c_size,
             "chunk_overlap": c_overlap,
             "skipped_papers": skipped_papers,
+            "failed_papers": failed_papers,
+            "partial_failure": bool(failed_papers),
             "reindexed_due_to_model_change": reindexed_due_to_model_change,
             "indexed_at": datetime.now(timezone.utc).isoformat(),
         }

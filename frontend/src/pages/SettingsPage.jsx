@@ -175,8 +175,8 @@ export default function SettingsPage() {
 
               <div className="p-3 rounded-lg bg-[#F8FAFC] border border-slate-200 text-xs space-y-1.5 text-slate-600">
                 <div><strong>Environment:</strong> {envStatus.environment || 'development'}</div>
-                <div><strong>Gemini Primary Model:</strong> {envStatus.gemini_model || 'gemini-3.8-flash'}</div>
-                <div><strong>Gemini Fallback Models:</strong> {envStatus.gemini_fallback_models || 'gemini-3.5-flash-lite,gemini-3.7-flash,gemini-4-hydrogen'}</div>
+                <div><strong>Gemini Primary Model:</strong> {envStatus.gemini_model || 'gemini-3.5-flash-lite'}</div>
+                <div><strong>Gemini Fallback Models:</strong> {envStatus.gemini_fallback_models || 'gemini-3.8-flash,gemini-4-hydrogen'}</div>
                 <div><strong>Vector Backend:</strong> {envStatus.vector_backend || 'chroma'}</div>
                 <div><strong>Embedding Model:</strong> {envStatus.embedding_model} ({envStatus.embedding_dimensions || 384} dims)</div>
                 <div><strong>Storage Backend:</strong> {envStatus.storage_backend}{envStatus.supabase_storage_bucket ? ` (${envStatus.supabase_storage_bucket})` : ''}</div>
@@ -244,38 +244,59 @@ export default function SettingsPage() {
               <thead>
                 <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
                   <th className="p-2.5 font-semibold">Model ID</th>
-                  <th className="p-2.5 font-semibold">Availability</th>
+                  <th className="p-2.5 font-semibold">Health / Verification</th>
                   <th className="p-2.5 font-semibold">Cooldown</th>
-                  <th className="p-2.5 font-semibold">Quota / Failure Category</th>
+                  <th className="p-2.5 font-semibold">Last Error Category / HTTP</th>
                   <th className="p-2.5 font-semibold">Last Success</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {(geminiStatus.models || []).map((m) => (
-                  <tr key={m.model_id}>
-                    <td className="p-2.5 font-medium text-[#0F172A]">
-                      {m.friendly_name} <span className="font-mono text-[11px] text-slate-400">({m.model_id})</span>
-                    </td>
-                    <td className="p-2.5">
-                      <span
-                        className={`px-2 py-0.5 rounded-full font-semibold ${
-                          m.available ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'
-                        }`}
-                      >
-                        {m.available ? (m.verified ? 'Verified Available' : 'Available') : 'Temporarily Unavailable'}
-                      </span>
-                    </td>
-                    <td className="p-2.5 tabular-nums text-slate-600">
-                      {m.in_cooldown ? `${m.cooldown_seconds_remaining}s remaining` : 'None'}
-                    </td>
-                    <td className="p-2.5 text-slate-600">
-                      {m.quota_exhaustion_type || m.last_failure_category || 'None'}
-                    </td>
-                    <td className="p-2.5 text-slate-500 tabular-nums">
-                      {m.last_success_at ? new Date(m.last_success_at).toLocaleString() : '—'}
-                    </td>
-                  </tr>
-                ))}
+                {(geminiStatus.models || []).map((m) => {
+                  const isQuota = Boolean(m.quota_exhaustion_type) || ['quota_rpd', 'rate_limit_rpm', 'quota_global'].includes(m.last_failure_category);
+                  const isOverload = ['temporary', 'timeout'].includes(m.last_failure_category);
+                  const label =
+                    m.status_label ||
+                    (!m.available
+                      ? isQuota
+                        ? `Quota Exhausted (${m.quota_exhaustion_type || '429'})`
+                        : isOverload
+                        ? 'Temporarily Overloaded (503)'
+                        : 'Unavailable'
+                      : m.verified === true
+                      ? 'Verified Available'
+                      : 'Unverified (Pending Call)');
+                  const badgeClass = !m.available
+                    ? isQuota
+                      ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                    : m.verified === true
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-slate-100 text-slate-600 border border-slate-200';
+                  const errorSummary = m.last_failure_category
+                    ? `${isQuota ? 'Quota' : isOverload ? 'Overload' : 'Error'}: ${m.quota_exhaustion_type || m.last_failure_category}${m.last_http_status ? ` (HTTP ${m.last_http_status})` : ''}`
+                    : 'None';
+                  return (
+                    <tr key={m.model_id}>
+                      <td className="p-2.5 font-medium text-[#0F172A]">
+                        {m.friendly_name} <span className="font-mono text-[11px] text-slate-400">({m.model_id})</span>
+                      </td>
+                      <td className="p-2.5">
+                        <span className={`px-2 py-0.5 rounded-full font-semibold ${badgeClass}`}>
+                          {label}
+                        </span>
+                      </td>
+                      <td className="p-2.5 tabular-nums text-slate-600">
+                        {m.in_cooldown ? `${m.cooldown_seconds_remaining}s remaining` : 'None'}
+                      </td>
+                      <td className="p-2.5 text-slate-600">
+                        {errorSummary}
+                      </td>
+                      <td className="p-2.5 text-slate-500 tabular-nums">
+                        {m.last_success_at ? new Date(m.last_success_at).toLocaleString() : '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

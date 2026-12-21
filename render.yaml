@@ -33,11 +33,15 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-3.8-flash
+        value: gemini-3.5-flash-lite
       - key: GEMINI_FALLBACK_MODELS
-        value: gemini-3.5-flash-lite,gemini-3.7-flash,gemini-4-hydrogen
+        value: gemini-3.8-flash,gemini-4-hydrogen
       - key: GEMINI_MAX_MODEL_ATTEMPTS
         value: "4"
+      - key: GEMINI_MAX_CONCURRENCY_PER_MODEL
+        value: "2"
+      - key: GEMINI_MAX_OUTPUT_TOKENS
+        value: "6144"
       - key: GEMINI_THINKING_LEVEL
         value: low
       - key: GEMINI_USE_INTERACTIONS
@@ -47,7 +51,13 @@ services:
       - key: GEMINI_EMBEDDING_DIMENSIONS
         value: "768"
       - key: GEMINI_EMBEDDING_BATCH_SIZE
-        value: "64"
+        value: "32"
+      - key: GEMINI_EMBEDDING_MAX_CHARS_PER_BATCH
+        value: "24000"
+      - key: GEMINI_EMBEDDING_BATCH_PACING_SECONDS
+        value: "0.25"
+      - key: GEMINI_EMBEDDING_MAX_CONCURRENCY
+        value: "1"
       - key: GEMINI_EMBEDDING_CACHE_MAX
         value: "512"
       - key: RAG_VECTOR_BACKEND

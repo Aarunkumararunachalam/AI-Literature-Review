@@ -24,7 +24,13 @@ from app.models.schemas import (
     ResearchGapsRequest,
     SummaryUpdateRequest,
 )
-from app.services.ai_service import AIConfigurationError, AIProviderError, AIQuotaError, ai_service
+from app.services.ai_service import (
+    AIConfigurationError,
+    AIProviderError,
+    AIQuotaError,
+    AIUnavailableError,
+    ai_service,
+)
 from app.services.analysis_service import analysis_service
 
 router = APIRouter(prefix="/api/analysis", tags=["AI Analysis"])
@@ -36,6 +42,8 @@ def _user_provider(user: Dict[str, Any]) -> str:
 
 def _handle_ai_error(exc: Exception) -> HTTPException:
     if isinstance(exc, AIConfigurationError):
+        return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    if isinstance(exc, AIUnavailableError):
         return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     if isinstance(exc, AIQuotaError):
         return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
@@ -71,7 +79,7 @@ def summarize_paper(
 
     try:
         summary_data = analysis_service.summarize_paper(paper, preferred_provider=_user_provider(current_user))
-    except (AIConfigurationError, AIQuotaError, AIProviderError) as exc:
+    except (AIConfigurationError, AIUnavailableError, AIQuotaError, AIProviderError) as exc:
         raise _handle_ai_error(exc)
 
     now = datetime.now(timezone.utc).isoformat()
@@ -236,7 +244,7 @@ def compare_project_papers(
         comp_data = analysis_service.compare_papers(
             papers, summaries_map, preferred_provider=_user_provider(current_user)
         )
-    except (AIConfigurationError, AIQuotaError, AIProviderError) as exc:
+    except (AIConfigurationError, AIUnavailableError, AIQuotaError, AIProviderError) as exc:
         raise _handle_ai_error(exc)
 
     now = datetime.now(timezone.utc).isoformat()
@@ -292,7 +300,7 @@ def generate_research_gaps(
         gap_data = analysis_service.analyze_research_gaps(
             papers, summaries_map, preferred_provider=_user_provider(current_user)
         )
-    except (AIConfigurationError, AIQuotaError, AIProviderError) as exc:
+    except (AIConfigurationError, AIUnavailableError, AIQuotaError, AIProviderError) as exc:
         raise _handle_ai_error(exc)
 
     now = datetime.now(timezone.utc).isoformat()
@@ -354,7 +362,7 @@ def generate_literature_survey(
             citation_style=payload.citation_style,
             preferred_provider=_user_provider(current_user),
         )
-    except (AIConfigurationError, AIQuotaError, AIProviderError) as exc:
+    except (AIConfigurationError, AIUnavailableError, AIQuotaError, AIProviderError) as exc:
         raise _handle_ai_error(exc)
 
     now = datetime.now(timezone.utc).isoformat()
@@ -433,7 +441,7 @@ def simulate_peer_review(
             focus_notes=payload.focus_notes or "",
             preferred_provider=_user_provider(current_user),
         )
-    except (AIConfigurationError, AIQuotaError, AIProviderError) as exc:
+    except (AIConfigurationError, AIUnavailableError, AIQuotaError, AIProviderError) as exc:
         raise _handle_ai_error(exc)
 
     now = datetime.now(timezone.utc).isoformat()
