@@ -330,12 +330,13 @@ class RAGService:
             f"User Question: {question}"
         )
 
-        answer = ai_service.generate_text(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            preferred_provider=preferred_provider,
-            temperature=0.15,
-        )
+        with ai_service.feature_context("rag_chat"):
+            answer = ai_service.generate_text(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                preferred_provider=preferred_provider,
+                temperature=0.15,
+            )
 
         sources = [
             {

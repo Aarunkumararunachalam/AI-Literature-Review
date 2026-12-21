@@ -13,6 +13,8 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.core.config import settings  # noqa: E402
 from app.services.ai_service import (  # noqa: E402
+    GEMINI_GENERATE_CONTENT_API_VERSION,
+    GEMINI_INTERACTIONS_ENDPOINT,
     _extract_status_code,
     ai_service,
     classify_gemini_error,
@@ -35,7 +37,7 @@ def probe_model(model: str, api_key: str) -> dict:
             }
         with httpx.Client(timeout=20.0) as client:
             resp = client.post(
-                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                GEMINI_INTERACTIONS_ENDPOINT,
                 headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 json=payload,
             )
@@ -57,7 +59,13 @@ def probe_model(model: str, api_key: str) -> dict:
 
     # 2. google-genai SDK generate_content fallback probe
     try:
-        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20000))
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                api_version=GEMINI_GENERATE_CONTENT_API_VERSION,
+                timeout=20000,
+            ),
+        )
         resp = client.models.generate_content(
             model=model,
             contents="Reply with exactly: GEMINI_OK",

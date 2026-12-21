@@ -234,7 +234,7 @@ class GeminiEmbeddingProvider:
                         f"Gemini embedding daily quota exhausted for '{self.model_name}'. "
                         "Wait for daily reset or reduce indexed document volume."
                     ) from exc
-                if cat == "bad_request":
+                if cat in ("bad_request", "request_config_error"):
                     raise AIProviderError(f"Gemini rejected embedding request: {last_message}") from exc
 
                 # Retry rate_limit_rpm, temporary, timeout with bounded backoff

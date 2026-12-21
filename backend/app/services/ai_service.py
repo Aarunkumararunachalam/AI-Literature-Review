@@ -3,8 +3,9 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -35,6 +36,14 @@ PROMPT_INJECTION_GUARD = (
 )
 
 RETIRED_GEMINI_MODELS = {"gemini-2.0-flash", "gemini-2.0-flash-exp", "gemini-1.5-flash", "gemini-1.5-pro"}
+
+# Explicit API versions per Gemini endpoint family so SDK default changes (e.g. google-genai defaulting to v1)
+# or GOOGLE_GENAI_API_VERSION overrides can never break v1beta-only GenerateContent fields like response_mime_type.
+GEMINI_GENERATE_CONTENT_API_VERSION = "v1beta"
+GEMINI_INTERACTIONS_API_VERSION = "v1beta"
+GEMINI_INTERACTIONS_ENDPOINT = (
+    f"https://generativelanguage.googleapis.com/{GEMINI_INTERACTIONS_API_VERSION}/interactions"
+)
 
 FRIENDLY_MODEL_NAMES = {
     "gemini-3.8-flash": "Gemini 3.8 Flash",
@@ -86,7 +95,8 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
     - quota_rpd (429 model-specific daily quota)
     - rate_limit_rpm (429 model-specific RPM/TPM)
     - model_unavailable (404 / retired / unsupported)
-    - bad_request (400)
+    - request_config_error (400 INVALID_ARGUMENT caused by API version or request payload mismatch)
+    - bad_request (other 400 errors)
     - timeout (ReadTimeout / ConnectTimeout)
     - temporary (500/502/503/504 / transient socket reset)
     - unknown
@@ -159,6 +169,33 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "message": f"Gemini model {quota_type} rate limit reached.",
         }
 
+    is_bad_request_status = (
+        status_code == 400 or "invalid_argument" in lower or "invalid_request" in lower
+    )
+    if is_bad_request_status and any(
+        kw in lower
+        for kw in (
+            "only available in v1beta",
+            "change your version to v1beta",
+            "only available in v1",
+            "api version",
+            "unknown name",
+            "cannot find field",
+            "response_mime_type",
+            "response_schema",
+            "response_json_schema",
+            "response_format",
+            "unexpected keyword",
+            "invalid json payload",
+        )
+    ):
+        return {
+            "category": "request_config_error",
+            "quota_type": None,
+            "retry_delay": None,
+            "message": f"Gemini API version or request payload configuration mismatch ({msg[:180]}).",
+        }
+
     if (
         status_code == 404
         or "not_found" in lower
@@ -199,7 +236,7 @@ def classify_gemini_error(status_code: Optional[int], raw_message: str) -> Dict[
             "message": "Gemini model is temporarily overloaded or unavailable (HTTP 503).",
         }
 
-    if status_code == 400 or "invalid_argument" in lower or "invalid_request" in lower:
+    if is_bad_request_status:
         return {
             "category": "bad_request",
             "quota_type": None,
@@ -376,7 +413,25 @@ class AIService:
     def get_last_call_meta(self) -> Optional[Dict[str, Any]]:
         return getattr(self._thread_local, "last_call_meta", None)
 
-    def _set_last_call_meta(self, provider: str, model_used: str, method: str) -> None:
+    @contextmanager
+    def feature_context(self, feature: str) -> Iterator[None]:
+        prev = getattr(self._thread_local, "current_feature", None)
+        self._thread_local.current_feature = feature
+        try:
+            yield
+        finally:
+            self._thread_local.current_feature = prev
+
+    def _current_feature(self, fallback: str = "unspecified") -> str:
+        return getattr(self._thread_local, "current_feature", None) or fallback
+
+    def _set_last_call_meta(
+        self,
+        provider: str,
+        model_used: str,
+        method: str,
+        api_version: Optional[str] = None,
+    ) -> None:
         primary = self.get_gemini_candidates()[0] if provider == "gemini" else settings.OPENAI_MODEL
         is_fallback = provider == "gemini" and model_used != primary
         self._thread_local.last_call_meta = {
@@ -386,6 +441,7 @@ class AIService:
             "primary_model": primary,
             "is_fallback": is_fallback,
             "method": method,
+            "api_version": api_version,
             "notice": (
                 f"Generated successfully using {friendly_model_name(model_used)} (automatic fallback)."
                 if is_fallback
@@ -470,26 +526,37 @@ class AIService:
         schema_model: Optional[Type[BaseModel]] = None,
         preferred_provider: Optional[str] = None,
         temperature: float = 0.15,
+        feature: Optional[str] = None,
     ) -> Dict[str, Any]:
-        raw = self.generate_text(
-            system_prompt=system_prompt + "\nRespond ONLY with valid JSON. Do not include markdown prose.",
-            user_prompt=user_prompt,
-            preferred_provider=preferred_provider,
-            temperature=temperature,
-            json_mode=True,
-            response_schema=schema_model,
-        )
+        resolved_feature = feature or (schema_model.__name__ if schema_model is not None else "structured_json")
+        with self.feature_context(resolved_feature):
+            raw = self.generate_text(
+                system_prompt=system_prompt + "\nRespond ONLY with valid JSON. Do not include markdown prose.",
+                user_prompt=user_prompt,
+                preferred_provider=preferred_provider,
+                temperature=temperature,
+                json_mode=True,
+                response_schema=schema_model,
+            )
         parsed = self._extract_json(raw)
         if schema_model is not None:
             try:
                 validated = schema_model.model_validate(parsed)
                 return validated.model_dump()
             except ValidationError as exc:
-                raise AIProviderError(f"AI output failed schema validation: {exc}") from exc
+                raise AIProviderError(
+                    f"AI output for '{resolved_feature}' failed schema validation: {exc}"
+                ) from exc
         return parsed
 
     @staticmethod
     def _extract_text_from_sdk_response(response: Any) -> str:
+        parsed = getattr(response, "parsed", None)
+        if parsed is not None:
+            if isinstance(parsed, BaseModel):
+                return parsed.model_dump_json()
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(parsed)
         candidates = getattr(response, "candidates", None) or []
         if candidates:
             content = getattr(candidates[0], "content", None)
@@ -503,6 +570,75 @@ class AIService:
                 return "".join(non_thought_texts).strip()
         text = getattr(response, "text", None)
         return text.strip() if text else ""
+
+    @staticmethod
+    def _build_generate_content_config(
+        types_module: Any,
+        *,
+        system_prompt: str,
+        temperature: float,
+        json_mode: bool,
+        response_schema: Optional[Type[BaseModel]] = None,
+    ) -> Any:
+        config_kwargs: Dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "temperature": temperature,
+            "max_output_tokens": 8192,
+        }
+        if json_mode:
+            config_kwargs["response_mime_type"] = "application/json"
+            if response_schema is not None:
+                config_kwargs["response_schema"] = response_schema
+        return types_module.GenerateContentConfig(**config_kwargs)
+
+    @staticmethod
+    def _build_interactions_payload(
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        json_mode: bool,
+        response_schema: Optional[Type[BaseModel]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Build a payload compliant with Gemini Interactions API (v1beta/interactions).
+        Never includes GenerateContent-only fields such as response_mime_type or response_schema.
+        """
+        gen_cfg: Dict[str, Any] = {"temperature": temperature}
+        if settings.GEMINI_THINKING_LEVEL and ("gemini-4" in model or "gemini-3" in model):
+            gen_cfg["thinking_level"] = settings.GEMINI_THINKING_LEVEL.lower()
+
+        payload: Dict[str, Any] = {
+            "model": model,
+            "input": user_prompt,
+            "store": False,
+            "system_instruction": system_prompt,
+            "generation_config": gen_cfg,
+        }
+        if json_mode:
+            fmt: Dict[str, Any] = {
+                "type": "text",
+                "mime_type": "application/json",
+            }
+            if response_schema is not None:
+                fmt["schema"] = response_schema.model_json_schema()
+            payload["response_format"] = fmt
+        return payload
+
+    def _create_generate_content_client(self) -> Tuple[Any, Any]:
+        from google import genai
+        from google.genai import types
+
+        timeout_ms = max(10000, settings.GEMINI_TIMEOUT_SECONDS * 1000)
+        client = genai.Client(
+            api_key=settings.GEMINI_API_KEY,
+            http_options=types.HttpOptions(
+                api_version=GEMINI_GENERATE_CONTENT_API_VERSION,
+                timeout=timeout_ms,
+            ),
+        )
+        return client, types
 
     @staticmethod
     def _extract_text_from_interactions_dict(data: Dict[str, Any]) -> str:
@@ -530,51 +666,22 @@ class AIService:
         json_mode: bool,
         response_schema: Optional[Type[BaseModel]] = None,
     ) -> str:
-        from google import genai
-        from google.genai import types
-
-        timeout_ms = max(10000, settings.GEMINI_TIMEOUT_SECONDS * 1000)
-        client = genai.Client(
-            api_key=settings.GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=timeout_ms),
+        """
+        Execute a Gemini Developer API GenerateContent call using the official google-genai SDK
+        explicitly pinned to api_version='v1beta' (required for response_mime_type / response_schema).
+        """
+        client, types = self._create_generate_content_client()
+        config = self._build_generate_content_config(
+            types,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            json_mode=json_mode,
+            response_schema=response_schema,
         )
-
-        if settings.GEMINI_USE_INTERACTIONS and hasattr(client, "interactions"):
-            gen_cfg: Dict[str, Any] = {"temperature": temperature}
-            if settings.GEMINI_THINKING_LEVEL and ("gemini-4" in model or "gemini-3" in model):
-                gen_cfg["thinking_level"] = settings.GEMINI_THINKING_LEVEL.lower()
-            kwargs: Dict[str, Any] = {
-                "model": model,
-                "input": user_prompt,
-                "store": False,
-                "system_instruction": system_prompt,
-                "generation_config": gen_cfg,
-            }
-            if json_mode and response_schema is not None:
-                kwargs["response_mime_type"] = "application/json"
-                kwargs["response_format"] = response_schema.model_json_schema()
-            interaction = client.interactions.create(**kwargs)
-            out = getattr(interaction, "output_text", None) or ""
-            if not out and hasattr(interaction, "model_dump"):
-                out = self._extract_text_from_interactions_dict(interaction.model_dump())
-            if not out:
-                raise AIProviderError("Gemini Interactions SDK returned an empty response.")
-            return out.strip()
-
-        config_kwargs: Dict[str, Any] = {
-            "system_instruction": system_prompt,
-            "temperature": temperature,
-            "max_output_tokens": 8192,
-        }
-        if json_mode:
-            config_kwargs["response_mime_type"] = "application/json"
-            if response_schema is not None:
-                config_kwargs["response_schema"] = response_schema
-
         response = client.models.generate_content(
             model=model,
             contents=user_prompt,
-            config=types.GenerateContentConfig(**config_kwargs),
+            config=config,
         )
         text = self._extract_text_from_sdk_response(response)
         if not text:
@@ -591,24 +698,17 @@ class AIService:
         json_mode: bool,
         response_schema: Optional[Type[BaseModel]] = None,
     ) -> str:
-        gen_cfg: Dict[str, Any] = {"temperature": temperature}
-        if settings.GEMINI_THINKING_LEVEL and ("gemini-4" in model or "gemini-3" in model):
-            gen_cfg["thinking_level"] = settings.GEMINI_THINKING_LEVEL.lower()
-
-        payload: Dict[str, Any] = {
-            "model": model,
-            "input": user_prompt,
-            "store": False,
-            "system_instruction": system_prompt,
-            "generation_config": gen_cfg,
-        }
-        if json_mode and response_schema is not None:
-            payload["response_mime_type"] = "application/json"
-            payload["response_format"] = response_schema.model_json_schema()
-
+        payload = self._build_interactions_payload(
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            json_mode=json_mode,
+            response_schema=response_schema,
+        )
         with httpx.Client(timeout=float(settings.GEMINI_TIMEOUT_SECONDS)) as client:
             resp = client.post(
-                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                GEMINI_INTERACTIONS_ENDPOINT,
                 headers={
                     "Content-Type": "application/json",
                     "x-goog-api-key": settings.GEMINI_API_KEY,
@@ -651,6 +751,7 @@ class AIService:
 
         last_error_msg = "Gemini API request failed."
         saw_quota = False
+        feature = self._current_feature("structured_json" if json_mode else "text_generation")
 
         for model in eligible:
             methods = (
@@ -662,6 +763,14 @@ class AIService:
             skip_to_next_model = False
 
             for method_idx, method in enumerate(methods):
+                used_method = (
+                    "rest_interactions" if method == "interactions" else "sdk_generate_content"
+                )
+                api_version = (
+                    GEMINI_INTERACTIONS_API_VERSION
+                    if method == "interactions"
+                    else GEMINI_GENERATE_CONTENT_API_VERSION
+                )
                 for attempt in range(max_attempts_per_method):
                     try:
                         if method == "interactions":
@@ -673,7 +782,6 @@ class AIService:
                                 json_mode=json_mode,
                                 response_schema=response_schema,
                             )
-                            used_method = "rest_interactions"
                         else:
                             text = self._call_gemini_sdk_generate(
                                 model=model,
@@ -683,14 +791,19 @@ class AIService:
                                 json_mode=json_mode,
                                 response_schema=response_schema,
                             )
-                            used_method = "sdk_generate_content"
 
                         self.cooldown_manager.record_success(model, used_method)
                         self.last_working_gemini_model = model
                         self.last_working_gemini_method = used_method
-                        self._set_last_call_meta("gemini", model, used_method)
+                        self._set_last_call_meta("gemini", model, used_method, api_version=api_version)
                         if model != candidates[0]:
-                            logger.info("Gemini automatic fallback succeeded using '%s' (%s).", model, used_method)
+                            logger.info(
+                                "Gemini automatic fallback succeeded [feature=%s model=%s method=%s api_version=%s].",
+                                feature,
+                                model,
+                                used_method,
+                                api_version,
+                            )
                         return text
 
                     except (AIConfigurationError, AIQuotaError):
@@ -704,9 +817,11 @@ class AIService:
                         quota_type = info["quota_type"]
 
                         logger.warning(
-                            "Gemini call failed [model=%s method=%s attempt=%d category=%s]: %s",
+                            "Gemini call failed [feature=%s model=%s method=%s api_version=%s attempt=%d category=%s]: %s",
+                            feature,
                             model,
-                            method,
+                            used_method,
+                            api_version,
                             attempt + 1,
                             cat,
                             redact_secrets(str(exc))[:260],
@@ -754,12 +869,14 @@ class AIService:
                             skip_to_next_model = True
                             break
 
-                        if cat == "bad_request":
-                            # If Interactions rejected optional response_format schema, allow trying SDK generate_content once
-                            if method == "interactions" and json_mode and response_schema is not None:
-                                break
-                            self.cooldown_manager.record_failure(model, category=cat)
-                            raise AIProviderError(friendly_msg) from exc
+                        if cat in ("request_config_error", "bad_request"):
+                            # Request configuration / payload mismatches must NOT trigger model fallback
+                            # or penalize healthy models with cooldowns.
+                            raise AIProviderError(
+                                f"{friendly_msg} "
+                                f"[method={used_method}, api_version={api_version}, "
+                                f"feature={feature}, model={model}]"
+                            ) from exc
 
                         if cat in ("temporary", "timeout"):
                             if attempt + 1 < max_attempts_per_method:
@@ -826,22 +943,32 @@ class AIService:
 
     @staticmethod
     def _extract_json(raw_text: str) -> Dict[str, Any]:
-        cleaned = raw_text.strip()
+        cleaned = (raw_text or "").strip()
+        if not cleaned:
+            raise AIProviderError("AI returned an empty response when JSON was expected.")
         fenced = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
         if fenced:
             cleaned = fenced.group(1).strip()
         try:
             data = json.loads(cleaned)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as first_exc:
             start = cleaned.find("{")
             end = cleaned.rfind("}")
             if start != -1 and end != -1 and end > start:
                 try:
                     data = json.loads(cleaned[start : end + 1])
                 except json.JSONDecodeError as exc:
-                    raise AIProviderError(f"Could not parse JSON from AI response: {exc}") from exc
+                    raise AIProviderError(
+                        f"AI returned malformed or incomplete JSON: {exc.msg} (line {exc.lineno}, col {exc.colno})."
+                    ) from exc
+            elif start != -1 and end < start:
+                raise AIProviderError(
+                    "AI returned incomplete or truncated JSON (missing closing brace)."
+                ) from first_exc
             else:
-                raise AIProviderError("AI response did not contain a valid JSON object.")
+                raise AIProviderError(
+                    "AI response did not contain a valid JSON object."
+                ) from first_exc
         if not isinstance(data, dict):
             raise AIProviderError("AI JSON response must be a JSON object.")
         return data

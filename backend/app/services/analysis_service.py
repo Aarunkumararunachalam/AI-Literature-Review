@@ -157,6 +157,7 @@ class AnalysisService:
             schema_model=PaperSummaryContent,
             preferred_provider=preferred_provider,
             temperature=0.1,
+            feature="summarize_paper",
         )
 
     def compare_papers(
@@ -203,6 +204,7 @@ class AnalysisService:
             schema_model=ComparisonResult,
             preferred_provider=preferred_provider,
             temperature=0.15,
+            feature="compare_papers",
         )
 
     def analyze_research_gaps(
@@ -254,6 +256,7 @@ class AnalysisService:
             schema_model=ResearchGapsResult,
             preferred_provider=preferred_provider,
             temperature=0.2,
+            feature="research_gaps",
         )
 
     def generate_literature_survey(
@@ -311,6 +314,7 @@ class AnalysisService:
             schema_model=LiteratureSurveySections,
             preferred_provider=preferred_provider,
             temperature=0.25,
+            feature="literature_survey",
         )
         sections["references"] = references
         return sections
@@ -353,6 +357,7 @@ class AnalysisService:
             schema_model=PeerReviewResult,
             preferred_provider=preferred_provider,
             temperature=0.2,
+            feature="peer_review",
         )
 
 
