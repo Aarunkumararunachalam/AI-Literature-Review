@@ -90,3 +90,33 @@
    npm run dev
    ```
    Open `http://localhost:5173`. (Note: Restart `uvicorn` whenever `.env` values are edited, since `--reload` watches `.py` files.)
+
+---
+
+## 6. Gemini `response_mime_type` / `v1beta` API Version Fix & Verification (2026-12-21)
+
+- **Symptom on Production**: Research Gap Analysis intermittently failed with `400 INVALID_ARGUMENT: The field 'response_mime_type' is only available in v1beta. Change your version to v1beta to use this.`
+- **Root Cause**:
+  1. `backend/requirements-prod.txt` specifies unpinned `google-genai>=1.0.0`; newer releases default the Gemini Developer API client to `v1`, while local `.venv` ran `google-genai==1.47.0` (which defaulted to `v1beta`). `_call_gemini_sdk_generate()` did not pass `api_version="v1beta"`.
+  2. `_call_gemini_interactions_rest()` and the misplaced `client.interactions.create(...)` branch inside `_call_gemini_sdk_generate()` sent GenerateContent-only `response_mime_type` and raw schema `response_format` to the Interactions API.
+  3. Structured JSON requests failed with `400` whenever execution fell back from `rest_interactions` to `sdk_generate_content` on `v1`, while plain-text RAG calls remained unaffected.
+- **Fixes Applied (Commit `5acaedb`)**:
+  - Pinned GenerateContent SDK client explicitly to `types.HttpOptions(api_version="v1beta", timeout=timeout_ms)` in `backend/app/services/ai_service.py` (and `backend/scripts/check_gemini.py`).
+  - Standardized Interactions API payloads (`_build_interactions_payload`) to use `response_format={"type": "text", "mime_type": "application/json", "schema": ...}` with zero GenerateContent-only fields (`response_mime_type`, `response_schema`, `response_json_schema`).
+  - Removed the misplaced `client.interactions.create` branch from `_call_gemini_sdk_generate` so the fallback strictly calls `client.models.generate_content` on `v1beta`.
+  - Added `request_config_error` classification for HTTP `400`/`INVALID_ARGUMENT` version/payload mismatches (no model fallback, no cooldown penalty, safe internal diagnostics with `method`, `api_version`, `feature`, `model`, and secret redaction).
+  - Enhanced `generate_structured`, `_extract_text_from_sdk_response` (`response.parsed` support), and `_extract_json` (explicit empty/truncated/malformed JSON errors). Tagged all 6 AI features (`summarize_paper`, `compare_papers`, `research_gaps`, `literature_survey`, `peer_review`, `rag_chat`).
+  - Left `backend/app/services/embedding_service.py` endpoint version untouched (only added `request_config_error` to its non-retryable check).
+- **Tests & Live Verification**:
+  - **Backend pytest suite**: **37/37 passed** (including 8 new regression tests in `backend/tests/test_gemini_response_format.py`).
+  - **Local minimal real Gemini smoke test (`gemini-3.5-flash-lite`)**:
+    - `rest_interactions` (`response_format={type, mime_type, schema}`): **PASSED** (`{'ok': True, 'label': 'interactions_ok'}`).
+    - `sdk_generate_content` (`api_version='v1beta'`, `response_mime_type='application/json'`, `response_schema`): **PASSED** (`{'ok': True, 'label': 'sdk_v1beta_ok'}`).
+    - A separate `ResearchGapsResult` probe against `rest_interactions` returned transient HTTP `503` (not `400`).
+  - **Live Render production verification** (`https://ai-literature-review.onrender.com`, commit `5acaedb`):
+    - `/api/health`: `200 OK` (`database_connected: true`, `storage_backend: "supabase"`, `vector_backend: "pgvector"`).
+    - `POST /api/analysis/research-gaps/{pid}`: **`200 OK`** (`10.75s`, 2 gaps, all 8 schema keys, `ai_meta`: `model_used="gemini-3.5-flash-lite"`, `method="rest_interactions"`, `api_version="v1beta"`).
+    - `POST /api/analysis/summarize/{paper_id}`: **`200 OK`** (`4.1s`, all 12 schema keys, `ai_meta`: `model_used="gemini-3.5-flash-lite"`, `method="rest_interactions"`, `api_version="v1beta"`).
+    - Verified `429 quota_rpd` fallback preserved: `gemini-3.8-flash` hit `quota_rpd`, entered cooldown, failed over automatically to `gemini-3.5-flash-lite`, and the second call skipped `gemini-3.8-flash` directly.
+    - Temporary verification project deleted (`DELETE 200`).
+  - **Frontend**: No frontend files modified; rebuild not required.

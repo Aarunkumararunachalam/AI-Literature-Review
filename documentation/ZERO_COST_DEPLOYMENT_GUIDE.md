@@ -239,17 +239,37 @@ python scripts/check_supabase_storage.py
 
 ---
 
+## 5A. Troubleshooting: Intermittent Gemini `400` (`response_mime_type` is only available in `v1beta`)
+
+### Root Cause
+1. **SDK API version drift:** Local dev (`backend/.venv`) ran `google-genai==1.47.0` (defaults to `v1beta`), while production (`backend/requirements-prod.txt`) specifies `google-genai>=1.0.0` (newer releases default the Gemini Developer API client to `v1`). `_call_gemini_sdk_generate()` created `genai.Client(api_key=..., http_options=types.HttpOptions(timeout=timeout_ms))` **without** `api_version="v1beta"`, so structured JSON requests using `response_mime_type="application/json"` were sent to `v1` and rejected with HTTP `400 INVALID_ARGUMENT`.
+2. **Interactions payload mismatch:** Both `_call_gemini_interactions_rest()` and the misplaced `client.interactions.create(...)` branch inside `_call_gemini_sdk_generate()` passed GenerateContent-only `response_mime_type="application/json"` alongside raw JSON schema in `response_format`, instead of the Interactions API `response_format={"type": "text", "mime_type": "application/json", "schema": ...}`.
+3. **Why it was intermittent:** Plain-text requests (e.g., RAG chat) did not send `response_mime_type`, and structured requests succeeded whenever `rest_interactions` succeeded directly — failing with `400` when falling back to `sdk_generate_content` on `v1`.
+4. **Error classification gap:** HTTP `400` API-version/payload mismatches were grouped under `bad_request` and could trigger unnecessary fallback on the `interactions` path instead of failing fast with safe diagnostics.
+
+### Fixes Applied (Commit `5acaedb`)
+- **Explicit `v1beta` pinning for GenerateContent:** Added `GEMINI_GENERATE_CONTENT_API_VERSION = "v1beta"` and `_create_generate_content_client()` using `types.HttpOptions(api_version="v1beta", timeout=timeout_ms)` in `backend/app/services/ai_service.py` (and aligned `backend/scripts/check_gemini.py`). This overrides both newer SDK defaults and any `GOOGLE_GENAI_API_VERSION` environment override.
+- **Compliant Interactions API payloads:** Added `_build_interactions_payload()` targeting `https://generativelanguage.googleapis.com/v1beta/interactions` using `response_format={"type": "text", "mime_type": "application/json", "schema": ...}` (never passing `response_mime_type`, `response_schema`, or `response_json_schema`).
+- **Clean SDK fallback separation:** Removed the misplaced `client.interactions.create(...)` branch from `_call_gemini_sdk_generate()` so the `generate_content` fallback always executes `client.models.generate_content(...)` on `v1beta`.
+- **Standardized structured output handling:** Enhanced `generate_structured()`, `_extract_text_from_sdk_response()` (handles `response.parsed` Pydantic/dict outputs and candidate text parts), and `_extract_json()` (clear sanitized errors for empty, truncated, malformed, or non-object JSON without fabricating data).
+- **Diagnostic feature tagging & error classification:** Added `feature_context()` labels (`summarize_paper`, `compare_papers`, `research_gaps`, `literature_survey`, `peer_review`, `rag_chat`). HTTP `400` / `INVALID_ARGUMENT` version or payload mismatches are classified as `request_config_error`, do **not** trigger model fallback or cooldowns, and log only safe metadata (`method`, `api_version`, `feature`, `model`, redacted message).
+- **Preserved separation:** `GeminiEmbeddingProvider` (`backend/app/services/embedding_service.py`) was kept on its own embedding endpoint configuration; it only gained `request_config_error` in its non-retryable check. The four-model fallback list (`gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-3.7-flash`, `gemini-4-hydrogen`) and 429/404/503/504/timeout fallback behavior are unchanged.
+
+---
+
 ## 6. Honest Verification Matrix
 
 | Check | Status | Method / Notes |
 |---|---|---|
-| Local backend test suite (`pytest`, excluding Playwright & live Gemini tests) | **Passed (29/29)** | Earlier 27/27 + 2 new tests in `test_cloud_adapters.py` (`10/10` passed in latest run) verifying `sb_secret_` header separation, legacy JWT compat, `sb_publishable_` rejection, `x-upsert: false`, `object_exists`, secret redaction, 403 RLS hint, and orphan cleanup |
-| `backend/app/services/rag_service.py` restoration & syntax | **Passed** | Restored from Git HEAD (`12,256 bytes`), refactored cleanly, passed `py_compile` and tests |
+| Local backend test suite (`pytest`, excluding Playwright & live Gemini tests) | **Passed (37/37)** | Previous 29/29 + 8 new regression tests in `backend/tests/test_gemini_response_format.py` covering `v1beta` pinning with `GOOGLE_GENAI_API_VERSION=v1`, Interactions payload compliance, SDK fallback isolation, `request_config_error` no-fallback/no-redaction-leak, truncated/malformed JSON, and all 6 AI features |
+| Minimal local real Gemini structured-output smoke test | **Passed (2/2)** | `gemini-3.5-flash-lite`: `rest_interactions` (`{'ok': True, 'label': 'interactions_ok'}`) and `sdk_generate_content` on `v1beta` (`{'ok': True, 'label': 'sdk_v1beta_ok'}`). A separate `ResearchGapsResult` REST probe returned transient HTTP `503` (not `400`) |
+| `backend/app/services/rag_service.py` restoration & syntax | **Passed** | Passed `py_compile` and tests |
 | Production lazy-import check (no `torch`, `sentence_transformers`, `chromadb`, `mongomock`, `fitz`, `reportlab`, `docx` at startup) | **Passed** | Verified via isolated subprocess in `test_cloud_adapters.py` |
 | `GeminiEmbeddingProvider` (batching, L2 norm, 768 dims, caching, retries, RPD/auth/404 handling, no text fallback) | **Passed (mocked)** | Not called live to avoid wasting Gemini quota |
-| `PgVectorStore` (parameterized SQL, `user_id`/`project_id` isolation, model/dim filters, delete scoping, redaction) | **Passed (mocked)** | Live pgvector insert/search pending end-to-end test after upload fix |
-| `SupabaseStorageAdapter` (isolated paths, `apikey`-only for `sb_secret_`, `x-upsert: false`, upload/exists/download/delete, signed URL, no local writes, 50 MB cap) | **Passed (mocked)** | Live probe pending Render redeploy / `SUPABASE_*` env vars (`check_supabase_storage.py` safely skipped locally because local `.env` has no Supabase keys) |
-| Frontend production build (`npm run build`) & `dist/` secret/localhost audit | **Passed** | Clean build (`vite build` exit 0); only `axios`'s internal non-browser fallback `"http://localhost"` and static UI help text mentioning `GEMINI_API_KEY` |
+| `PgVectorStore` (parameterized SQL, `user_id`/`project_id` isolation, model/dim filters, delete scoping, redaction) | **Passed (mocked)** | Live pgvector insert/search pending end-to-end test |
+| `SupabaseStorageAdapter` (isolated paths, `apikey`-only for `sb_secret_`, `x-upsert: false`, upload/exists/download/delete, signed URL, no local writes, 50 MB cap) | **Passed (mocked)** | Live probe pending `SUPABASE_*` env vars locally |
+| Frontend production build (`npm run build`) & `dist/` secret/localhost audit | **Skipped (unchanged)** | No frontend files modified in commit `5acaedb` (previous build passed cleanly) |
 | Deployed Render `/api/health` (`https://ai-literature-review.onrender.com/api/health`) | **Passed (live)** | Returned `status: "ok"`, `environment: "production"`, `database_mode: "mongodb"`, `database_connected: true`, `storage_backend: "supabase"`, `vector_backend: "pgvector"`, `embedding_model: "gemini-embedding-001"`, `embedding_dimensions: 768` |
+| Live Render production structured-output verification (commit `5acaedb`) | **Passed (live)** | Controlled temp project (cleaned up, `DELETE 200`): `POST /api/analysis/research-gaps/{pid}` → `200 OK` (`10.75s`, 2 gaps, all 8 schema keys) and `POST /api/analysis/summarize/{paper_id}` → `200 OK` (`4.1s`, all 12 schema keys). Both returned `ai_meta.api_version="v1beta"`, `method="rest_interactions"`, `model_used="gemini-3.5-flash-lite"` (automatic fallback after `gemini-3.8-flash` hit `quota_rpd`). Live `sdk_generate_content` fallback was verified locally rather than forced on production. |
 | Live MongoDB Atlas ping from current local machine | **Failed (`ServerSelectionTimeoutError`)** | Local network/IP allowlist issue only; MongoDB Atlas **is connected** live on Render |
-| Live Supabase PDF upload → PyMuPDF → Gemini embeddings → pgvector → RAG answer → report download | **Not Yet Verified Live** | Push this fix to trigger Render auto-deploy, then verify live upload & workflow using one small PDF |
+| Live Supabase PDF upload → PyMuPDF → Gemini embeddings → pgvector → RAG answer → report download | **Not Yet Verified Live** | Outside scope of this Gemini structured-output fix; pending end-to-end cloud test |
